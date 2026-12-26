@@ -1,6 +1,17 @@
 import { useEffect, useState } from 'react';
 import { Banknote, History, ShieldCheck, Ticket as TicketIcon, PlusCircle } from 'lucide-react';
 import type { User } from 'firebase/auth';
+import {
+  addDoc,
+  collection,
+  doc,
+  onSnapshot,
+  orderBy,
+  query,
+  serverTimestamp,
+  updateDoc,
+} from 'firebase/firestore';
+import { db } from './firebase';
 import type {
   DayCloseRecord,
   DrawGame,
@@ -11,6 +22,7 @@ import type {
   PrizeRates,
   TabId,
   Ticket,
+  TicketBet,
   VoidActor,
 } from './types';
 import {
@@ -33,14 +45,12 @@ import {
   loadLimits,
   loadPayouts,
   loadPrizeRates,
-  loadTickets,
   saveAdminUnlocked,
   saveDayCloses,
   saveDraws,
   saveLimits,
   savePayouts,
   savePrizeRates,
-  saveTickets,
 } from './storage';
 import {
   SheetsAuthError,
@@ -87,9 +97,81 @@ const NAV_ITEMS: {
   { id: 'payouts', label: 'Payouts', icon: Banknote },
 ];
 
+function cleanBetForFirestore(bet: TicketBet): Record<string, unknown> {
+  const cleaned: Record<string, unknown> = {
+    id: bet.id,
+    chosenNumber: bet.chosenNumber,
+    amount: bet.amount,
+    status: bet.status,
+    prizeWon: bet.prizeWon,
+  };
+  if (bet.matchedTier !== undefined) cleaned.matchedTier = bet.matchedTier;
+  if (bet.matchedGame !== undefined) cleaned.matchedGame = bet.matchedGame;
+  return cleaned;
+}
+
+function mapFirestoreTicket(
+  docId: string,
+  data: Record<string, unknown>,
+): Ticket {
+  const rawCreated = data.createdAt as
+    | { toDate?: () => Date }
+    | string
+    | null
+    | undefined;
+  const createdAt =
+    rawCreated && typeof rawCreated === 'object' && typeof rawCreated.toDate === 'function'
+      ? rawCreated.toDate().toISOString()
+      : typeof rawCreated === 'string'
+        ? rawCreated
+        : typeof data.createdAtIso === 'string'
+          ? data.createdAtIso
+          : new Date().toISOString();
+
+  const rawTicket = {
+    ...(data as Partial<Ticket>),
+    id: typeof data.id === 'string' ? data.id : docId,
+    docId,
+    buyerName: typeof data.buyerName === 'string' ? data.buyerName : '',
+    buyerPhone: typeof data.buyerPhone === 'string' ? data.buyerPhone : '',
+    chosenNumber: typeof data.chosenNumber === 'string' ? data.chosenNumber : '',
+    amount: Number(data.amount) || 0,
+    date: typeof data.date === 'string' ? data.date : getTodayLocalDate(),
+    createdAt,
+    status:
+      data.status === 'Pending' ||
+      data.status === 'WINNING' ||
+      data.status === 'Losing' ||
+      data.status === 'Voided'
+        ? data.status
+        : 'Pending',
+    prizeWon: Number(data.prizeWon) || 0,
+    paid: Boolean(data.paid),
+    printCount:
+      typeof data.printCount === 'number' && Number.isFinite(data.printCount)
+        ? Math.max(0, Math.floor(data.printCount))
+        : 0,
+  } as Ticket;
+
+  const bets = getTicketBets(rawTicket);
+  const amount = bets.reduce((sum, b) => sum + (Number(b.amount) || 0), 0);
+  const prizeWon = bets.reduce((sum, b) => sum + (Number(b.prizeWon) || 0), 0);
+  const status = rawTicket.status === 'Voided' ? 'Voided' : deriveTicketStatus(bets);
+
+  return {
+    ...rawTicket,
+    docId,
+    chosenNumber: bets[0]?.chosenNumber ?? rawTicket.chosenNumber,
+    amount,
+    prizeWon,
+    status,
+    bets,
+  };
+}
+
 export default function App() {
   const [activeTab, setActiveTab] = useState<TabId>('buy');
-  const [tickets, setTickets] = useState<Ticket[]>(() => loadTickets());
+  const [tickets, setTickets] = useState<Ticket[]>([]);
   const [payouts, setPayouts] = useState<PayoutRecord[]>(() => loadPayouts());
   const [dayCloses, setDayCloses] = useState<DayCloseRecord[]>(() =>
     loadDayCloses(),
@@ -134,6 +216,30 @@ export default function App() {
       setNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(id);
+  }, []);
+
+  // Load tickets in real-time from Firestore collection "tickets"
+  useEffect(() => {
+    const ticketsQuery = query(
+      collection(db, 'tickets'),
+      orderBy('createdAt', 'desc'),
+    );
+    const unsubscribe = onSnapshot(
+      ticketsQuery,
+      (snapshot) => {
+        const nextTickets = snapshot.docs.map((snap) =>
+          mapFirestoreTicket(
+            snap.id,
+            snap.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>,
+          ),
+        );
+        setTickets(nextTickets);
+      },
+      (err) => {
+        console.error('Firestore tickets subscription error:', err);
+      },
+    );
+    return unsubscribe;
   }, []);
 
   useEffect(() => {
@@ -432,9 +538,25 @@ export default function App() {
       printCount: 0,
     };
 
-    const nextTickets = [newTicket, ...tickets];
-    setTickets(nextTickets);
-    saveTickets(nextTickets);
+    const addDocPromise = addDoc(collection(db, 'tickets'), {
+      id: newTicket.id,
+      buyerName: newTicket.buyerName,
+      buyerPhone: newTicket.buyerPhone,
+      chosenNumber: newTicket.chosenNumber,
+      amount: newTicket.amount,
+      bets: newTicket.bets.map(cleanBetForFirestore),
+      date: newTicket.date,
+      drawTime: newTicket.drawTime,
+      createdAt: serverTimestamp(),
+      createdAtIso: createdAt,
+      status: newTicket.status,
+      prizeWon: newTicket.prizeWon,
+      paid: newTicket.paid,
+      printCount: 0,
+    }).catch((err) => {
+      console.error('Failed to save ticket to Firestore:', err);
+      return null;
+    });
 
     // Auto-print via connected Xprinter (Bluetooth / USB); otherwise warn & allow RE-PRINT later
     if (!printerConn) {
@@ -459,16 +581,14 @@ export default function App() {
     });
 
     void sendEscPos(printerConn, payload)
-      .then(() => {
-        setTickets((prev) => {
-          const updated = prev.map((t) =>
-            t.id === newTicket.id
-              ? { ...t, printCount: 1, lastPrintedAt: printedAt }
-              : t,
-          );
-          saveTickets(updated);
-          return updated;
-        });
+      .then(async () => {
+        const docRef = await addDocPromise;
+        if (docRef) {
+          await updateDoc(doc(db, 'tickets', docRef.id), {
+            printCount: 1,
+            lastPrintedAt: printedAt,
+          });
+        }
         setPrinterStatusMsg(`Printed ticket ${newTicket.id}.`);
       })
       .catch((err) => {
@@ -596,13 +716,13 @@ export default function App() {
       });
       await sendEscPos(printerConn, payload);
 
-      const nextTickets = tickets.map((t) =>
-        t.id === ticketId
-          ? { ...t, printCount: nextCount, lastPrintedAt: printedAt }
-          : t,
-      );
-      setTickets(nextTickets);
-      saveTickets(nextTickets);
+      const targetDocId = target.docId;
+      if (targetDocId) {
+        await updateDoc(doc(db, 'tickets', targetDocId), {
+          printCount: nextCount,
+          lastPrintedAt: printedAt,
+        });
+      }
       setPrinterStatusMsg(
         isReprint
           ? `Re-printed ${ticketId} (* RE-PRINT COPY *).`
@@ -656,34 +776,35 @@ export default function App() {
     }
 
     const voidedAt = new Date().toISOString();
-    let updatedTicket: Ticket | null = null;
-    const nextTickets = tickets.map((t) => {
-      if (t.id !== ticketId) return t;
-      const nextBets = getTicketBets(t).map((b) => ({
-        ...b,
-        status: 'Voided' as const,
-        prizeWon: 0,
-        matchedTier: undefined,
-        matchedGame: undefined,
-      }));
-      updatedTicket = {
-        ...t,
-        bets: nextBets,
-        status: 'Voided' as const,
+    const nextBets: TicketBet[] = getTicketBets(target).map((b) => ({
+      id: b.id,
+      chosenNumber: b.chosenNumber,
+      amount: b.amount,
+      status: 'Voided' as const,
+      prizeWon: 0,
+    }));
+    const updatedTicket: Ticket = {
+      ...target,
+      bets: nextBets,
+      status: 'Voided',
+      prizeWon: 0,
+      voidedAt,
+      voidedBy: actor,
+    };
+
+    if (target.docId) {
+      void updateDoc(doc(db, 'tickets', target.docId), {
+        bets: nextBets.map(cleanBetForFirestore),
+        status: 'Voided',
         prizeWon: 0,
         voidedAt,
         voidedBy: actor,
-      };
-      return updatedTicket;
-    });
-
-    setTickets(nextTickets);
-    saveTickets(nextTickets);
-
-    if (actor === 'Admin' && autoSync && sheetsToken && spreadsheetId) {
-      void runSheetsSync(nextTickets, draws);
+      }).catch((err) => {
+        console.error('Failed to void ticket in Firestore:', err);
+      });
     }
-    return { ok: true, ticket: updatedTicket! };
+
+    return { ok: true, ticket: updatedTicket };
   }
 
   function handleSaveDrawResult(input: {
@@ -747,14 +868,21 @@ export default function App() {
     let winnersCount = 0;
     let totalEstimatedPayout = 0;
 
-    const updatedTickets = tickets.map((ticket) => {
-      if (ticket.status === 'Voided') return ticket;
-      if (ticket.date !== input.drawDate) return ticket;
-      if (ticket.drawTime && ticket.drawTime !== input.drawTime) return ticket;
+    const ticketsToUpdate: {
+      docId: string;
+      bets: TicketBet[];
+      status: Ticket['status'];
+      prizeWon: number;
+    }[] = [];
+
+    tickets.forEach((ticket) => {
+      if (ticket.status === 'Voided') return;
+      if (ticket.date !== input.drawDate) return;
+      if (ticket.drawTime && ticket.drawTime !== input.drawTime) return;
 
       const bets = getTicketBets(ticket);
       let anyChecked = false;
-      const nextBets = bets.map((bet) => {
+      const nextBets: TicketBet[] = bets.map((bet) => {
         if (bet.status !== 'Pending') return bet;
 
         const evaluation = evaluateBetAgainstDraw(
@@ -785,26 +913,38 @@ export default function App() {
         }
 
         return {
-          ...bet,
+          id: bet.id,
+          chosenNumber: bet.chosenNumber,
+          amount: bet.amount,
           status: 'Losing' as const,
           prizeWon: 0,
-          matchedTier: undefined,
-          matchedGame: undefined,
         };
       });
 
       if (!anyChecked) {
-        return ticket;
+        return;
       }
 
-      const totalPrize = nextBets.reduce((sum, b) => sum + b.prizeWon, 0);
-      return {
-        ...ticket,
-        bets: nextBets,
-        status: deriveTicketStatus(nextBets),
-        prizeWon: totalPrize,
-      };
+      if (ticket.docId) {
+        const totalPrize = nextBets.reduce((sum, b) => sum + b.prizeWon, 0);
+        ticketsToUpdate.push({
+          docId: ticket.docId,
+          bets: nextBets,
+          status: deriveTicketStatus(nextBets),
+          prizeWon: totalPrize,
+        });
+      }
     });
+
+    for (const upd of ticketsToUpdate) {
+      void updateDoc(doc(db, 'tickets', upd.docId), {
+        bets: upd.bets.map(cleanBetForFirestore),
+        status: upd.status,
+        prizeWon: upd.prizeWon,
+      }).catch((err) => {
+        console.error('Failed to update draw result in Firestore:', err);
+      });
+    }
 
     const newDraw: DrawResult = {
       id: generateUniqueId('DRW'),
@@ -824,14 +964,8 @@ export default function App() {
     const nextDraws = [newDraw, ...draws];
     setPrizeRates({ ...input.prizeRates });
     savePrizeRates(input.prizeRates);
-    setTickets(updatedTickets);
-    saveTickets(updatedTickets);
     setDraws(nextDraws);
     saveDraws(nextDraws);
-
-    if (autoSync && sheetsToken && spreadsheetId) {
-      void runSheetsSync(updatedTickets, nextDraws);
-    }
 
     return {
       ok: true,
@@ -949,19 +1083,18 @@ export default function App() {
       createdAt: new Date().toISOString(),
     };
 
-    const nextTickets = tickets.map((t) =>
-      t.id === target.id ? { ...t, paid: true, paidAt: today } : t,
-    );
-    const nextPayouts = [newPayout, ...payouts];
+    if (target.docId) {
+      void updateDoc(doc(db, 'tickets', target.docId), {
+        paid: true,
+        paidAt: today,
+      }).catch((err) => {
+        console.error('Failed to update payout in Firestore:', err);
+      });
+    }
 
-    setTickets(nextTickets);
-    saveTickets(nextTickets);
+    const nextPayouts = [newPayout, ...payouts];
     setPayouts(nextPayouts);
     savePayouts(nextPayouts);
-
-    if (autoSync && sheetsToken && spreadsheetId) {
-      void runSheetsSync(nextTickets, draws);
-    }
 
     return { ok: true, payout: newPayout };
   }

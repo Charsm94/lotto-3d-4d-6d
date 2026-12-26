@@ -24,6 +24,7 @@ export interface TicketBet {
 
 export interface Ticket {
   id: string;
+  docId?: string; // Firestore document ID in collection "tickets"
   buyerName: string;
   buyerPhone: string;
   chosenNumber: string; // Primary (first) bet number

@@ -53,7 +53,7 @@ const RESULTS_HEADER = [
   'Saved At',
 ];
 
-const app = initializeApp(firebaseConfig);
+const app = initializeApp(firebaseConfig, 'sheets-auth');
 const auth = getAuth(app);
 
 const provider = new GoogleAuthProvider();
