@@ -1,0 +1,6 @@
+{
+  "name": "Lottery Ticket",
+  "description": "Mobile-friendly 3-digit lottery ticket sales, results, admin panel, and payouts manager with local browser storage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
