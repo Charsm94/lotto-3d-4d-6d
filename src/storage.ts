@@ -30,6 +30,7 @@ export const STORAGE_KEYS = {
   buyDraft: 'lottery_buy_draft_v1',
   historySeeded: 'lottery_history_seeded_v1',
   adminUnlocked: 'lottery_admin_unlocked_v1',
+  savedTicketDocIds: 'lottery_saved_ticket_doc_ids_v1',
 } as const;
 
 export const PHILIPPINE_TIME_ZONE = 'Asia/Manila'; // Fixed UTC+8, no DST
@@ -591,6 +592,39 @@ export function loadTickets(): Ticket[] {
 
 export function saveTickets(tickets: Ticket[]): void {
   writeJson(STORAGE_KEYS.tickets, tickets);
+}
+
+export function loadSavedTicketDocIds(): string[] {
+  const data = readJson<unknown>(STORAGE_KEYS.savedTicketDocIds, []);
+  if (!Array.isArray(data)) return [];
+  const seen = new Set<string>();
+  const ids: string[] = [];
+  for (const item of data) {
+    if (typeof item === 'string') {
+      const trimmed = item.trim();
+      if (trimmed && !seen.has(trimmed)) {
+        seen.add(trimmed);
+        ids.push(trimmed);
+      }
+    }
+  }
+  return ids;
+}
+
+export function saveTicketDocId(docId: string): string[] {
+  const trimmed = docId.trim();
+  if (!trimmed) return loadSavedTicketDocIds();
+  const existing = loadSavedTicketDocIds().filter((id) => id !== trimmed);
+  const next = [trimmed, ...existing];
+  writeJson(STORAGE_KEYS.savedTicketDocIds, next);
+  return next;
+}
+
+export function removeSavedTicketDocId(docId: string): string[] {
+  const trimmed = docId.trim();
+  const next = loadSavedTicketDocIds().filter((id) => id !== trimmed);
+  writeJson(STORAGE_KEYS.savedTicketDocIds, next);
+  return next;
 }
 
 export function loadPayouts(): PayoutRecord[] {

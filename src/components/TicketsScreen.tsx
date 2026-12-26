@@ -21,6 +21,9 @@ interface TicketsScreenProps {
     ticketId: string,
     actor: VoidActor,
   ) => { ok: true; ticket: Ticket } | { ok: false; error: string };
+  onDeleteTicket?: (
+    ticketId: string,
+  ) => Promise<{ ok: true } | { ok: false; error: string }>;
   onPrintTicket: (
     ticketId: string,
   ) => Promise<
@@ -43,12 +46,14 @@ export function TicketsScreen({
   nowMs,
   adminUnlocked,
   onVoidTicket,
+  onDeleteTicket,
   onPrintTicket,
   onGoBuyTicket,
 }: TicketsScreenProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [filter, setFilter] = useState<TicketFilter>('All');
   const [confirmVoidId, setConfirmVoidId] = useState<string | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<{
     type: 'success' | 'error';
     message: string;
@@ -95,6 +100,22 @@ export function TicketsScreen({
     setFeedback({
       type: 'success',
       message: `Ticket ${ticketId} voided by ${actor}.`,
+    });
+  }
+
+  function handleConfirmDelete(ticketId: string) {
+    if (!onDeleteTicket) return;
+    setFeedback(null);
+    void onDeleteTicket(ticketId).then((res) => {
+      setConfirmDeleteId(null);
+      if (!res.ok) {
+        setFeedback({ type: 'error', message: res.error });
+        return;
+      }
+      setFeedback({
+        type: 'success',
+        message: `Ticket ${ticketId} deleted.`,
+      });
     });
   }
 
@@ -466,6 +487,35 @@ export function TicketsScreen({
                         )
                       )}
 
+                      {adminUnlocked && onDeleteTicket && (
+                        confirmDeleteId === ticket.id ? (
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleConfirmDelete(ticket.id)}
+                              className="min-h-[36px] rounded-lg bg-red-700 px-3 text-xs font-semibold text-white hover:bg-red-800 whitespace-nowrap"
+                            >
+                              Confirm Delete
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmDeleteId(null)}
+                              className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            onClick={() => setConfirmDeleteId(ticket.id)}
+                            className="min-h-[36px] rounded-lg border border-red-200 bg-white px-3 text-xs font-semibold text-red-700 hover:bg-red-50 whitespace-nowrap"
+                          >
+                            Delete
+                          </button>
+                        )
+                      )}
+
                       <button
                         type="button"
                         onClick={() => handlePrintClick(ticket.id)}
@@ -475,6 +525,37 @@ export function TicketsScreen({
                         RE-PRINT
                       </button>
                     </div>
+                  </div>
+                )}
+
+                {isVoid && adminUnlocked && onDeleteTicket && (
+                  <div className="mt-3 flex justify-end border-t border-slate-200/80 pt-3">
+                    {confirmDeleteId === ticket.id ? (
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleConfirmDelete(ticket.id)}
+                          className="min-h-[36px] rounded-lg bg-red-700 px-3 text-xs font-semibold text-white hover:bg-red-800 whitespace-nowrap"
+                        >
+                          Confirm Delete
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setConfirmDeleteId(null)}
+                          className="min-h-[36px] rounded-lg border border-slate-300 bg-white px-3 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setConfirmDeleteId(ticket.id)}
+                        className="min-h-[36px] rounded-lg border border-red-200 bg-white px-3 text-xs font-semibold text-red-700 hover:bg-red-50 whitespace-nowrap"
+                      >
+                        Delete
+                      </button>
+                    )}
                   </div>
                 )}
               </article>

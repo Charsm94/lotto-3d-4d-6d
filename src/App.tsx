@@ -9,7 +9,9 @@ import {
 import {
   addDoc,
   collection,
+  deleteDoc,
   doc,
+  getDoc,
   onSnapshot,
   orderBy,
   query,
@@ -49,11 +51,14 @@ import {
   loadLimits,
   loadPayouts,
   loadPrizeRates,
+  loadSavedTicketDocIds,
+  removeSavedTicketDocId,
   saveDayCloses,
   saveDraws,
   saveLimits,
   savePayouts,
   savePrizeRates,
+  saveTicketDocId,
 } from './storage';
 import {
   SheetsAuthError,
@@ -244,8 +249,22 @@ export default function App() {
     return unsubscribe;
   }, []);
 
-  // Load tickets in real-time from Firestore collection "tickets"
+  // Admin (authorized UID): listen to all tickets in real-time with onSnapshot.
+  // Bettors (not logged in): NEVER run a collection query or onSnapshot; wait for
+  // auth check and load only saved localStorage document IDs via getDoc.
   useEffect(() => {
+    if (adminAuthChecking) return;
+
+    if (!adminUnlocked) {
+      // Immediately clear any tickets left in state if Admin just logged out.
+      setTickets((prev) => {
+        const savedSet = new Set(loadSavedTicketDocIds());
+        if (savedSet.size === 0) return [];
+        return prev.filter((t) => (t.docId ? savedSet.has(t.docId) : true));
+      });
+      return;
+    }
+
     const ticketsQuery = query(
       collection(db, 'tickets'),
       orderBy('createdAt', 'desc'),
@@ -266,7 +285,74 @@ export default function App() {
       },
     );
     return unsubscribe;
-  }, []);
+  }, [adminAuthChecking, adminUnlocked]);
+
+  // Bettor loader: fetch ONLY saved Firestore document IDs with getDoc (on load, logout, and Tickets tab visit)
+  useEffect(() => {
+    if (adminAuthChecking || adminUnlocked) return;
+    if (activeTab !== 'tickets' && activeTab !== 'buy') return;
+
+    const savedIds = loadSavedTicketDocIds();
+    if (savedIds.length === 0) {
+      setTickets((prev) => prev.filter((t) => !t.docId));
+      return;
+    }
+
+    let cancelled = false;
+    void (async () => {
+      const results = await Promise.allSettled(
+        savedIds.map((docId) => getDoc(doc(db, 'tickets', docId))),
+      );
+      if (cancelled) return;
+
+      const loaded: Ticket[] = [];
+      const loadedDocIds = new Set<string>();
+      const deletedDocIds = new Set<string>();
+      const failedDocIds = new Set<string>();
+
+      results.forEach((res, idx) => {
+        const docId = savedIds[idx];
+        if (res.status !== 'fulfilled') {
+          console.error(`Failed to load ticket ${docId}:`, res.reason);
+          failedDocIds.add(docId);
+          return;
+        }
+        const snap = res.value;
+        if (!snap.exists()) {
+          removeSavedTicketDocId(docId);
+          deletedDocIds.add(docId);
+          return;
+        }
+        loadedDocIds.add(snap.id);
+        loaded.push(
+          mapFirestoreTicket(
+            snap.id,
+            snap.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>,
+          ),
+        );
+      });
+
+      const currentSavedSet = new Set(loadSavedTicketDocIds());
+      const queriedSet = new Set(savedIds);
+
+      setTickets((prev) => {
+        const keepFromPrev = prev.filter((t) => {
+          if (!t.docId) return true; // Optimistic ticket awaiting addDoc
+          if (deletedDocIds.has(t.docId)) return false;
+          if (loadedDocIds.has(t.docId)) return false; // Replaced with fresh snapshot
+          if (failedDocIds.has(t.docId)) return true; // Keep previous copy on transient error
+          return currentSavedSet.has(t.docId) && !queriedSet.has(t.docId); // Added during fetch
+        });
+
+        const combined = [...keepFromPrev, ...loaded];
+        return combined.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+      });
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [adminAuthChecking, adminUnlocked, activeTab]);
 
   useEffect(() => {
     if (!printJob) return;
@@ -582,6 +668,10 @@ export default function App() {
       printCount: 0,
     };
 
+    if (!adminUnlocked) {
+      setTickets((prev) => [newTicket, ...prev]);
+    }
+
     const addDocPromise = addDoc(collection(db, 'tickets'), {
       id: newTicket.id,
       buyerName: newTicket.buyerName,
@@ -597,10 +687,22 @@ export default function App() {
       prizeWon: newTicket.prizeWon,
       paid: newTicket.paid,
       printCount: 0,
-    }).catch((err) => {
-      console.error('Failed to save ticket to Firestore:', err);
-      return null;
-    });
+    })
+      .then((docRef) => {
+        saveTicketDocId(docRef.id);
+        setTickets((prev) =>
+          prev.map((t) =>
+            t.id === newTicket.id && t.createdAt === createdAt
+              ? { ...t, docId: docRef.id }
+              : t,
+          ),
+        );
+        return docRef;
+      })
+      .catch((err) => {
+        console.error('Failed to save ticket to Firestore:', err);
+        return null;
+      });
 
     // Auto-print via connected Xprinter (Bluetooth / USB); otherwise warn & allow RE-PRINT later
     if (!printerConn) {
@@ -628,10 +730,24 @@ export default function App() {
       .then(async () => {
         const docRef = await addDocPromise;
         if (docRef) {
-          await updateDoc(doc(db, 'tickets', docRef.id), {
-            printCount: 1,
-            lastPrintedAt: printedAt,
-          });
+          try {
+            await updateDoc(doc(db, 'tickets', docRef.id), {
+              printCount: 1,
+              lastPrintedAt: printedAt,
+            });
+          } catch (err) {
+            console.warn('Could not update printCount in Firestore:', err);
+          }
+          if (!adminUnlocked) {
+            setTickets((prev) =>
+              prev.map((t) =>
+                t.docId === docRef.id ||
+                (t.id === newTicket.id && t.createdAt === createdAt)
+                  ? { ...t, docId: docRef.id, printCount: 1, lastPrintedAt: printedAt }
+                  : t,
+              ),
+            );
+          }
         }
         setPrinterStatusMsg(`Printed ticket ${newTicket.id}.`);
       })
@@ -762,10 +878,23 @@ export default function App() {
 
       const targetDocId = target.docId;
       if (targetDocId) {
-        await updateDoc(doc(db, 'tickets', targetDocId), {
-          printCount: nextCount,
-          lastPrintedAt: printedAt,
-        });
+        try {
+          await updateDoc(doc(db, 'tickets', targetDocId), {
+            printCount: nextCount,
+            lastPrintedAt: printedAt,
+          });
+        } catch (err) {
+          console.warn('Could not update printCount in Firestore:', err);
+        }
+      }
+      if (!adminUnlocked) {
+        setTickets((prev) =>
+          prev.map((t) =>
+            t.id === ticketId
+              ? { ...t, printCount: nextCount, lastPrintedAt: printedAt }
+              : t,
+          ),
+        );
       }
       setPrinterStatusMsg(
         isReprint
@@ -843,12 +972,43 @@ export default function App() {
         prizeWon: 0,
         voidedAt,
         voidedBy: actor,
-      }).catch((err) => {
-        console.error('Failed to void ticket in Firestore:', err);
-      });
+      })
+        .then(() => {
+          if (!adminUnlocked) {
+            setTickets((prev) =>
+              prev.map((t) => (t.id === ticketId ? updatedTicket : t)),
+            );
+          }
+        })
+        .catch((err) => {
+          console.error('Failed to void ticket in Firestore:', err);
+        });
     }
 
     return { ok: true, ticket: updatedTicket };
+  }
+
+  async function handleDeleteTicket(
+    ticketId: string,
+  ): Promise<{ ok: true } | { ok: false; error: string }> {
+    if (!adminUnlocked) {
+      return { ok: false, error: 'Admin sign-in required to delete tickets.' };
+    }
+    const target = tickets.find((t) => t.id === ticketId);
+    if (!target) {
+      return { ok: false, error: 'Ticket not found.' };
+    }
+    if (!target.docId) {
+      return { ok: false, error: 'Ticket is not synced to Firestore yet.' };
+    }
+    try {
+      await deleteDoc(doc(db, 'tickets', target.docId));
+      removeSavedTicketDocId(target.docId);
+      return { ok: true };
+    } catch (err) {
+      console.error('Failed to delete ticket in Firestore:', err);
+      return { ok: false, error: 'Failed to delete ticket.' };
+    }
   }
 
   function handleSaveDrawResult(input: {
@@ -1277,6 +1437,7 @@ export default function App() {
             nowMs={nowMs}
             adminUnlocked={adminUnlocked}
             onVoidTicket={handleVoidTicket}
+            onDeleteTicket={handleDeleteTicket}
             onPrintTicket={handlePrintTicket}
             onGoBuyTicket={() => handleTabChange('buy')}
           />
