@@ -1,6 +1,11 @@
 import { useEffect, useState } from 'react';
 import { Banknote, History, ShieldCheck, Ticket as TicketIcon, PlusCircle } from 'lucide-react';
-import type { User } from 'firebase/auth';
+import {
+  onAuthStateChanged,
+  signInWithEmailAndPassword,
+  signOut,
+  type User,
+} from 'firebase/auth';
 import {
   addDoc,
   collection,
@@ -11,7 +16,7 @@ import {
   serverTimestamp,
   updateDoc,
 } from 'firebase/firestore';
-import { db } from './firebase';
+import { ADMIN_UID, auth, db } from './firebase';
 import type {
   DayCloseRecord,
   DrawGame,
@@ -39,13 +44,11 @@ import {
   getTodayLocalDate,
   getVoidWindowInfo,
   isLast2GoverningDraw,
-  loadAdminUnlocked,
   loadDayCloses,
   loadDraws,
   loadLimits,
   loadPayouts,
   loadPrizeRates,
-  saveAdminUnlocked,
   saveDayCloses,
   saveDraws,
   saveLimits,
@@ -181,9 +184,10 @@ export default function App() {
   const [prizeRates, setPrizeRates] = useState<PrizeRates>(() =>
     loadPrizeRates(),
   );
-  const [adminUnlocked, setAdminUnlocked] = useState<boolean>(() =>
-    loadAdminUnlocked(),
-  );
+  const [adminUser, setAdminUser] = useState<User | null>(null);
+  const [adminAuthChecking, setAdminAuthChecking] = useState(true);
+  const [adminAuthError, setAdminAuthError] = useState('');
+  const adminUnlocked = adminUser?.uid === ADMIN_UID;
   const [nowMs, setNowMs] = useState<number>(() => Date.now());
 
   // Admin-only Google Sheets state (access token kept in memory only).
@@ -216,6 +220,28 @@ export default function App() {
       setNowMs(Date.now());
     }, 1000);
     return () => window.clearInterval(id);
+  }, []);
+
+  // Firebase Auth listener for Admin panel only (bettors never need to log in)
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      if (!user) {
+        setAdminUser(null);
+        setAdminAuthChecking(false);
+        return;
+      }
+      if (user.uid !== ADMIN_UID) {
+        setAdminUser(null);
+        setAdminAuthError('Not authorized');
+        setAdminAuthChecking(false);
+        void signOut(auth);
+        return;
+      }
+      setAdminUser(user);
+      setAdminAuthError('');
+      setAdminAuthChecking(false);
+    });
+    return unsubscribe;
   }, []);
 
   // Load tickets in real-time from Firestore collection "tickets"
@@ -408,14 +434,32 @@ export default function App() {
     window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
   }
 
-  function handleUnlockAdmin() {
-    setAdminUnlocked(true);
-    saveAdminUnlocked(true);
+  async function handleAdminSignIn(
+    email: string,
+    password: string,
+  ): Promise<{ ok: true } | { ok: false; error: string }> {
+    setAdminAuthError('');
+    try {
+      const credential = await signInWithEmailAndPassword(auth, email, password);
+      if (credential.user.uid !== ADMIN_UID) {
+        await signOut(auth);
+        setAdminUser(null);
+        setAdminAuthError('Not authorized');
+        return { ok: false, error: 'Not authorized' };
+      }
+      setAdminUser(credential.user);
+      return { ok: true };
+    } catch {
+      const message = 'Invalid email or password.';
+      setAdminAuthError(message);
+      return { ok: false, error: message };
+    }
   }
 
-  function handleLockAdmin() {
-    setAdminUnlocked(false);
-    saveAdminUnlocked(false);
+  async function handleAdminSignOut(): Promise<void> {
+    await signOut(auth);
+    setAdminUser(null);
+    setAdminAuthError('');
   }
 
   function handleBuyTicket(input: {
@@ -1243,8 +1287,11 @@ export default function App() {
         {activeTab === 'admin' && (
           <AdminScreen
             unlocked={adminUnlocked}
-            onUnlock={handleUnlockAdmin}
-            onLock={handleLockAdmin}
+            adminEmail={adminUser?.email ?? ''}
+            authChecking={adminAuthChecking}
+            authError={adminAuthError}
+            onAdminSignIn={handleAdminSignIn}
+            onAdminSignOut={handleAdminSignOut}
             tickets={tickets}
             payouts={payouts}
             dayCloses={dayCloses}

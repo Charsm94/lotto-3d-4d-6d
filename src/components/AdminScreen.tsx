@@ -57,8 +57,14 @@ const TIER_SUMMARY_KEYS: MatchTier[] = ['Last 2', '3D', '4D', '6D'];
 
 interface AdminScreenProps {
   unlocked: boolean;
-  onUnlock: () => void;
-  onLock: () => void;
+  adminEmail: string;
+  authChecking: boolean;
+  authError: string;
+  onAdminSignIn: (
+    email: string,
+    password: string,
+  ) => Promise<{ ok: true } | { ok: false; error: string }>;
+  onAdminSignOut: () => Promise<void>;
   tickets: Ticket[];
   payouts: PayoutRecord[];
   dayCloses: DayCloseRecord[];
@@ -121,8 +127,11 @@ interface AdminScreenProps {
 
 export function AdminScreen({
   unlocked,
-  onUnlock,
-  onLock,
+  adminEmail,
+  authChecking,
+  authError,
+  onAdminSignIn,
+  onAdminSignOut,
   tickets,
   payouts,
   dayCloses,
@@ -141,9 +150,11 @@ export function AdminScreen({
 }: AdminScreenProps) {
   const today = getTodayLocalDate();
 
-  // PIN gate state
-  const [pinInput, setPinInput] = useState('');
-  const [pinError, setPinError] = useState('');
+  // Firebase Email + Password login state
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [loginError, setLoginError] = useState('');
+  const [isLoggingIn, setIsLoggingIn] = useState(false);
 
   // Draw Result form state
   const [drawDate, setDrawDate] = useState(today);
@@ -427,14 +438,27 @@ export function AdminScreen({
     return { ok: true, rates: out };
   }
 
-  function handlePinSubmit(e: FormEvent) {
+  async function handleLoginSubmit(e: FormEvent) {
     e.preventDefault();
-    setPinError('');
-    if (pinInput.trim() === '1234') {
-      setPinInput('');
-      onUnlock();
-    } else {
-      setPinError('Admin PIN is wrong');
+    setLoginError('');
+
+    const email = loginEmail.trim();
+    if (!email || !loginPassword) {
+      setLoginError('Please enter your email and password.');
+      return;
+    }
+
+    setIsLoggingIn(true);
+    try {
+      const res = await onAdminSignIn(email, loginPassword);
+      if (!res.ok) {
+        setLoginError(res.error);
+        return;
+      }
+      setLoginEmail('');
+      setLoginPassword('');
+    } finally {
+      setIsLoggingIn(false);
     }
   }
 
@@ -631,7 +655,24 @@ export function AdminScreen({
     setPastWinners('0');
   }
 
+  if (authChecking) {
+    return (
+      <div className="mx-auto max-w-md py-6 sm:py-12">
+        <div className="rounded-2xl border border-slate-200 bg-white p-6 text-center sm:p-8">
+          <div className="mx-auto flex h-12 w-12 items-center justify-center rounded-xl bg-slate-100 text-slate-800">
+            <Lock className="h-6 w-6" aria-hidden="true" />
+          </div>
+          <h1 className="mt-4 text-2xl font-bold tracking-tight text-slate-900">
+            Admin Panel
+          </h1>
+          <p className="mt-2 text-sm text-slate-600">Checking admin session…</p>
+        </div>
+      </div>
+    );
+  }
+
   if (!unlocked) {
+    const displayedError = loginError || authError;
     return (
       <div className="mx-auto max-w-md py-6 sm:py-12">
         <div className="rounded-2xl border border-slate-200 bg-white p-6 sm:p-8">
@@ -642,47 +683,68 @@ export function AdminScreen({
             Admin Panel
           </h1>
           <p className="mt-1.5 text-center text-sm text-slate-600">
-            Enter the admin PIN to enter draw results, void tickets within 30 minutes, pay winners, close the day, and manage limits.
+            Sign in with your authorized admin account to enter draw results, void tickets within 30 minutes, pay winners, close the day, and manage limits.
           </p>
 
-          {pinError && (
+          {displayedError && (
             <div
               role="alert"
               className="mt-5 flex items-center gap-2.5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm font-semibold text-red-800"
             >
               <AlertCircle className="h-4 w-4 shrink-0 text-red-700" aria-hidden="true" />
-              <span>{pinError}</span>
+              <span>{displayedError}</span>
             </div>
           )}
 
-          <form onSubmit={handlePinSubmit} className="mt-5 space-y-4">
+          <form onSubmit={handleLoginSubmit} noValidate className="mt-5 space-y-4">
             <div>
               <label
-                htmlFor="admin-pin"
+                htmlFor="admin-email"
                 className="block text-sm font-semibold text-slate-800"
               >
-                Admin PIN
+                Email
               </label>
               <input
-                id="admin-pin"
-                type="password"
-                inputMode="numeric"
-                autoComplete="off"
-                value={pinInput}
+                id="admin-email"
+                type="email"
+                autoComplete="username"
+                value={loginEmail}
                 onChange={(e) => {
-                  setPinInput(e.target.value);
-                  if (pinError) setPinError('');
+                  setLoginEmail(e.target.value);
+                  if (loginError) setLoginError('');
                 }}
-                placeholder="Enter PIN"
-                className="mt-1.5 block min-h-[54px] w-full rounded-xl border border-slate-300 bg-slate-50 px-4 text-center font-mono text-2xl font-bold tracking-[0.35em] text-slate-900 placeholder:tracking-normal placeholder:font-sans placeholder:text-base placeholder:font-normal placeholder:text-slate-400 focus:border-blue-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-700/20"
+                placeholder="Enter admin email"
+                className="mt-1.5 block min-h-[48px] w-full rounded-xl border border-slate-300 bg-slate-50 px-4 text-base text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-700/20"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="admin-password"
+                className="block text-sm font-semibold text-slate-800"
+              >
+                Password
+              </label>
+              <input
+                id="admin-password"
+                type="password"
+                autoComplete="current-password"
+                value={loginPassword}
+                onChange={(e) => {
+                  setLoginPassword(e.target.value);
+                  if (loginError) setLoginError('');
+                }}
+                placeholder="Enter password"
+                className="mt-1.5 block min-h-[48px] w-full rounded-xl border border-slate-300 bg-slate-50 px-4 text-base text-slate-900 placeholder:text-slate-400 focus:border-blue-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-700/20"
               />
             </div>
 
             <button
               type="submit"
-              className="flex min-h-[52px] w-full items-center justify-center rounded-xl bg-blue-700 px-6 text-base font-semibold text-white transition-colors hover:bg-blue-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 focus-visible:ring-offset-2 active:scale-[0.99]"
+              disabled={isLoggingIn}
+              className="flex min-h-[52px] w-full items-center justify-center rounded-xl bg-blue-700 px-6 text-base font-semibold text-white transition-colors hover:bg-blue-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-slate-400 active:scale-[0.99]"
             >
-              Confirm with PIN
+              {isLoggingIn ? 'Signing in…' : 'Sign In'}
             </button>
           </form>
         </div>
@@ -706,16 +768,16 @@ export function AdminScreen({
           </h1>
           <p className="mt-0.5 flex items-center gap-1.5 text-sm text-slate-600">
             <ShieldCheck className="h-4 w-4 text-emerald-700" aria-hidden="true" />
-            Unlocked for this session
+            {adminEmail ? `Signed in as ${adminEmail}` : 'Authorized admin'}
           </p>
         </div>
         <button
           type="button"
-          onClick={onLock}
+          onClick={() => void onAdminSignOut()}
           className="inline-flex min-h-[44px] items-center gap-2 rounded-xl border border-slate-300 bg-white px-4 text-sm font-semibold text-slate-700 transition-colors hover:bg-slate-50 hover:text-slate-900 whitespace-nowrap shrink-0"
         >
           <LogOut className="h-4 w-4 shrink-0" aria-hidden="true" />
-          Lock
+          Logout
         </button>
       </div>
 
