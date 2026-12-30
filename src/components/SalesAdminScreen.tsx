@@ -149,7 +149,7 @@ interface SalesAdminScreenProps {
   onSetAppUserStatus?: (
     userId: string,
     nextStatus: AppUserStatus,
-  ) => { ok: true; user: AppUser } | { ok: false; error: string };
+  ) => Promise<{ ok: true; user: AppUser } | { ok: false; error: string }>;
 }
 
 const GAMES: MatchTier[] = ['Last 2', '3D', '4D', '6D'];

@@ -253,7 +253,7 @@ interface AdminScreenProps {
   onSetAppUserStatus?: (
     userId: string,
     nextStatus: AppUserStatus,
-  ) => { ok: true; user: AppUser } | { ok: false; error: string };
+  ) => Promise<{ ok: true; user: AppUser } | { ok: false; error: string }>;
   sheetsProps: {
     user: User | null;
     accessToken: string | null;

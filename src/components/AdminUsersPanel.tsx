@@ -38,7 +38,7 @@ interface AdminUsersPanelProps {
   onSetUserStatus: (
     userId: string,
     nextStatus: AppUserStatus,
-  ) => { ok: true; user: AppUser } | { ok: false; error: string };
+  ) => Promise<{ ok: true; user: AppUser } | { ok: false; error: string }>;
 }
 
 type LogFilter = 'ALL' | 'AUTH' | 'VOID' | 'PAYOUT' | 'USERS';
@@ -211,11 +211,11 @@ export function AdminUsersPanel({
     }
   }
 
-  function handleToggleBlock(user: AppUser) {
+  async function handleToggleBlock(user: AppUser) {
     setFeedback(null);
     const nextStatus: AppUserStatus =
       user.status === 'Blocked' ? 'Active' : 'Blocked';
-    const res = onSetUserStatus(user.id, nextStatus);
+    const res = await onSetUserStatus(user.id, nextStatus);
     if (!res.ok) {
       setFeedback({ type: 'error', message: res.error });
       return;

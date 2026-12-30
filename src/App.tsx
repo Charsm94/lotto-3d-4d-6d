@@ -19,10 +19,12 @@ import {
   deleteDoc,
   doc,
   getDoc,
+  getDocs,
   onSnapshot,
   orderBy,
   query,
   serverTimestamp,
+  setDoc,
   updateDoc,
 } from 'firebase/firestore';
 import { ADMIN_UID, auth, db } from './firebase';
@@ -501,27 +503,77 @@ export default function App() {
     });
   }
 
-  // Seed first Admin account (admin / CHANGE_ME, mustChangePin: true) if no users exist yet.
+  // Real-time Firestore sync for app_users collection
   useEffect(() => {
-    if (appUsers.length > 0) return;
-    let cancelled = false;
-    void createSeedAdminUser().then((seed) => {
-      if (cancelled) return;
-      setAppUsers((prev) => {
-        if (prev.length > 0) return prev;
-        const next = [seed];
-        saveAppUsers(next);
-        return next;
-      });
-    });
-    return () => {
-      cancelled = true;
-    };
-  }, [appUsers.length]);
+    const q = query(collection(db, 'app_users'));
+    const unsubscribe = onSnapshot(
+      q,
+      (snapshot) => {
+        const remoteUsers: AppUser[] = snapshot.docs.map((snap) => {
+          const data = snap.data();
+          return {
+            id: snap.id,
+            name: String(data.name || ''),
+            username: normalizeUsername(String(data.username || '')),
+            pinHash: String(data.pinHash || ''),
+            pinSalt: String(data.pinSalt || ''),
+            role: data.role === 'Admin' ? 'Admin' : 'Agent',
+            status: data.status === 'Blocked' ? 'Blocked' : 'Active',
+            mustChangePin: Boolean(data.mustChangePin),
+            failedAttempts: Number(data.failedAttempts) || 0,
+            lockedUntilMs: Number(data.lockedUntilMs) || 0,
+            createdAt: String(data.createdAt || new Date().toISOString()),
+            updatedAt: String(data.updatedAt || new Date().toISOString()),
+          };
+        });
 
-  // Verify restored session on reload & enforce immediate logout if Blocked
+        if (remoteUsers.length > 0) {
+          setAppUsers(remoteUsers);
+          saveAppUsers(remoteUsers);
+        } else if (adminUser?.uid === ADMIN_UID) {
+          // If Firestore app_users is empty and Admin is connected, seed initial Admin
+          void createSeedAdminUser().then(async (seed) => {
+            try {
+              await setDoc(doc(db, 'app_users', seed.id), {
+                name: seed.name,
+                username: seed.username,
+                pinHash: seed.pinHash,
+                pinSalt: seed.pinSalt,
+                role: seed.role,
+                status: seed.status,
+                mustChangePin: seed.mustChangePin,
+                failedAttempts: seed.failedAttempts,
+                lockedUntilMs: seed.lockedUntilMs,
+                createdAt: seed.createdAt,
+                updatedAt: seed.updatedAt,
+              });
+            } catch (err) {
+              console.warn('Could not seed admin user in Firestore:', err);
+            }
+          });
+        }
+      },
+      (err) => {
+        // App_users listener errors must NEVER affect active sessions or kick out Admin
+        console.warn('Firestore app_users subscription notice (using cache):', err);
+      },
+    );
+    return unsubscribe;
+  }, [adminUser?.uid]);
+
+  // Verify restored session on reload & enforce immediate logout if Blocked (Agents only)
   useEffect(() => {
-    if (!activeSession || appUsers.length === 0) return;
+    if (!activeSession) return;
+    // CRITICAL: Signed-in Firebase Admin or any Admin session is authenticated via Firebase Auth
+    // and must NEVER be kicked out by agent session checks or app_users listener updates!
+    if (
+      activeSession.role === 'Admin' ||
+      isFirebaseAdminConnected ||
+      adminUser?.uid === ADMIN_UID
+    ) {
+      return;
+    }
+    if (appUsers.length === 0) return;
     const matched = appUsers.find((u) => u.id === activeSession.userId);
     if (!matched) {
       clearActiveUserSession();
@@ -557,26 +609,8 @@ export default function App() {
       });
       return;
     }
-    if (Date.now() - activeSession.lastActivityMs >= INACTIVITY_LOGOUT_MS) {
-      clearActiveUserSession();
-      clearAgentProfile();
-      clearAdminSessionState({ signOutFirebase: true, lockMessage: '' });
-      setActiveSession(null);
-      setAgentProfile(null);
-      setSheetsToken(null);
-      setGoogleUser(null);
-      setTickets([]);
-      setActiveTab('home');
-      setAccessDeniedBanner('');
-      window.history.replaceState({ tab: 'home' }, '', '#login');
-      setLoginStatusBanner('Logged out automatically after 30 minutes of inactivity.');
-      appendAudit('AUTO_LOGOUT', 'Auto-logout after 30 minutes of inactivity.', {
-        username: matched.username,
-        role: matched.role,
-      });
-    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [appUsers, activeSession?.userId]);
+  }, [appUsers, activeSession?.userId, activeSession?.role, isFirebaseAdminConnected, adminUser?.uid]);
 
   // Track user activity to reset 30-minute inactivity timer (and 5-minute Admin timer when on Admin page)
   useEffect(() => {
@@ -775,7 +809,7 @@ export default function App() {
       }
       if (user.uid !== ADMIN_UID) {
         setAdminUser(null);
-        setAdminAuthError('Access Denied. Not Admin.');
+        setAdminAuthError(`Access Denied. Not Admin. (UID ${user.uid} is not authorized)`);
         setAdminAuthChecking(false);
         void signOut(auth);
         return;
@@ -1197,8 +1231,9 @@ export default function App() {
       if (credential.user.uid !== ADMIN_UID) {
         await signOut(auth);
         setAdminUser(null);
-        setAdminAuthError('Access Denied. Not Admin.');
-        return { ok: false, error: 'Access Denied. Not Admin.' };
+        const unauthorizedMsg = `Access Denied. Not Admin. UID (${credential.user.uid}) is not authorized.`;
+        setAdminAuthError(unauthorizedMsg);
+        return { ok: false, error: unauthorizedMsg };
       }
       completeFirebaseAdminLogin(credential.user);
       return { ok: true };
@@ -3328,8 +3363,9 @@ export default function App() {
     const salt = generateSaltHex(12);
     const pinHash = await hashUserPin(input.pin.trim(), salt);
     const nowIso = new Date().toISOString();
+    const userId = generateUniqueId('USR');
     const newUser: AppUser = {
-      id: generateUniqueId('USR'),
+      id: userId,
       name: input.name.trim(),
       username: normUser,
       pinSalt: salt,
@@ -3342,6 +3378,32 @@ export default function App() {
       createdAt: nowIso,
       updatedAt: nowIso,
     };
+
+    try {
+      await setDoc(doc(db, 'app_users', userId), {
+        name: newUser.name,
+        username: newUser.username,
+        pinHash: newUser.pinHash,
+        pinSalt: newUser.pinSalt,
+        role: newUser.role,
+        status: newUser.status,
+        mustChangePin: newUser.mustChangePin,
+        failedAttempts: newUser.failedAttempts,
+        lockedUntilMs: newUser.lockedUntilMs,
+        createdAt: newUser.createdAt,
+        updatedAt: newUser.updatedAt,
+      });
+    } catch (err) {
+      console.error('Failed to save agent user to Firestore:', err);
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Firestore error: ${err.message}`
+            : 'Failed to save agent user to Firestore. Check connection or Firestore rules.',
+      };
+    }
+
     const next = [...appUsers, newUser];
     setAppUsers(next);
     saveAppUsers(next);
@@ -3378,6 +3440,27 @@ export default function App() {
       lockedUntilMs: 0,
       updatedAt: new Date().toISOString(),
     };
+
+    try {
+      await updateDoc(doc(db, 'app_users', userId), {
+        pinSalt: updated.pinSalt,
+        pinHash: updated.pinHash,
+        mustChangePin: updated.mustChangePin,
+        failedAttempts: updated.failedAttempts,
+        lockedUntilMs: updated.lockedUntilMs,
+        updatedAt: updated.updatedAt,
+      });
+    } catch (err) {
+      console.error('Failed to update PIN in Firestore:', err);
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Firestore error: ${err.message}`
+            : 'Failed to update PIN in Firestore.',
+      };
+    }
+
     const next = appUsers.map((u) => (u.id === userId ? updated : u));
     setAppUsers(next);
     saveAppUsers(next);
@@ -3387,10 +3470,10 @@ export default function App() {
     return { ok: true, user: updated };
   }
 
-  function handleSetAppUserStatus(
+  async function handleSetAppUserStatus(
     userId: string,
     nextStatus: AppUserStatus,
-  ): { ok: true; user: AppUser } | { ok: false; error: string } {
+  ): Promise<{ ok: true; user: AppUser } | { ok: false; error: string }> {
     if (!isUserAdmin || !isFirebaseAdminConnected) {
       return { ok: false, error: FIREBASE_ADMIN_REQUIRED_ERROR };
     }
@@ -3406,6 +3489,23 @@ export default function App() {
       status: nextStatus,
       updatedAt: new Date().toISOString(),
     };
+
+    try {
+      await updateDoc(doc(db, 'app_users', userId), {
+        status: updated.status,
+        updatedAt: updated.updatedAt,
+      });
+    } catch (err) {
+      console.error('Failed to update user status in Firestore:', err);
+      return {
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Firestore error: ${err.message}`
+            : 'Failed to update user status in Firestore.',
+      };
+    }
+
     const next = appUsers.map((u) => (u.id === userId ? updated : u));
     setAppUsers(next);
     saveAppUsers(next);
