@@ -3965,7 +3965,7 @@ export default function App() {
             onClick={() => handleTabChange('home')}
             className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 rounded-md"
           >
-            Lotto Check PH
+            Lotto Check PH v2
           </button>
 
           {/* Zone 2: Desktop single-line nav links */}
