@@ -11,6 +11,15 @@ import type { User } from 'firebase/auth';
 import {
   DEFAULT_PRIZE_RATES,
   DRAW_TIMES,
+  type AdminTransferMethod,
+  type AdminTransferRecord,
+  type AgentAccount,
+  type AgentDailyHistoryRecord,
+  type AgentOpeningVerification,
+  type AgentRemittanceRecord,
+  type AppUser,
+  type AppUserStatus,
+  type AuditLogEntry,
   type DayCloseRecord,
   type DrawGame,
   type DrawResult,
@@ -20,26 +29,39 @@ import {
   type PayoutRecord,
   type PrizeRates,
   type Ticket,
+  type UserRole,
 } from '../types';
 import {
+  computeAgentTrackerRows,
+  computeTrackerTotals,
   evaluateBetAgainstDraw,
   formatDurationShort,
   formatMoney,
+  formatPaidDateTime,
   formatTimeShort,
+  getBetWinLabel,
   getDayName,
   getDayScheduleSummary,
   getDefaultDrawTime,
   getLast2GoverningGame,
   getRequiredDigitsForGame,
+  getScheduleRuleDescription,
   getScheduledGames,
   getTicketBets,
+  getTicketKey,
   getTodayLocalDate,
   getVoidWindowInfo,
   isLast2GoverningDraw,
+  isUncheckedTicketStatus,
+  normalizeDrawDate,
+  normalizeDrawTime,
+  normalizeTicketStatusValue,
   sanitizeLotteryNumberInput,
 } from '../storage';
 import { StatusBadge } from './StatusBadge';
 import { GoogleSheetsCard } from './GoogleSheetsCard';
+import { AdminTrackerPanel } from './AdminTrackerPanel';
+import { AdminUsersPanel } from './AdminUsersPanel';
 
 const PRIZE_RATE_FIELDS: {
   key: keyof PrizeRates;
@@ -78,13 +100,92 @@ interface AdminScreenProps {
     drawGame: DrawGame;
     winningNumber: string;
     prizeRates: PrizeRates;
-  }) => {
-    ok: true;
-    draw: DrawResult;
-    checkedCount: number;
-    winnersCount: number;
-    totalEstimatedPayout: number;
-  } | { ok: false; error: string };
+  }) => Promise<
+    | {
+        ok: true;
+        draw: DrawResult;
+        checkedCount: number;
+        winnersCount: number;
+        lostCount: number;
+        exactWinnersCount: number;
+        last2WinnersCount: number;
+        totalEstimatedPayout: number;
+        corrected?: boolean;
+        previousWinningNumber?: string;
+        missingGames?: DrawGame[];
+        slotComplete?: boolean;
+        ticketsCheckedCount?: number;
+        stillPendingCount?: number;
+        firestoreUpdatedCount?: number;
+        firestoreFailedCount?: number;
+        firestoreErrorMessage?: string;
+        noMatchWarning?: string;
+      }
+    | { ok: false; error: string }
+  >;
+  onSaveDrawResults?: (input: {
+    drawDate: string;
+    drawTime: DrawTime;
+    results: { drawGame: DrawGame; winningNumber: string }[];
+    prizeRates: PrizeRates;
+  }) => Promise<
+    | {
+        ok: true;
+        results: {
+          draw: DrawResult;
+          checkedCount: number;
+          winnersCount: number;
+          lostCount: number;
+          exactWinnersCount: number;
+          last2WinnersCount: number;
+          totalEstimatedPayout: number;
+          corrected: boolean;
+          previousWinningNumber?: string;
+        }[];
+        missingGames: DrawGame[];
+        slotComplete: boolean;
+        slotSummary: {
+          ticketsCheckedCount: number;
+          winnersCount: number;
+          lostCount: number;
+          exactWinnersCount: number;
+          last2WinnersCount: number;
+          stillPendingCount: number;
+          totalEstimatedPayout: number;
+        };
+        firestoreUpdatedCount: number;
+        firestoreFailedCount: number;
+        firestoreErrorMessage?: string;
+        noMatchWarning?: string;
+      }
+    | { ok: false; error: string }
+  >;
+  onRecheckDraw?: (
+    drawDate: string,
+    drawTime: DrawTime,
+    overrideRates?: PrizeRates,
+  ) => Promise<
+    | {
+        ok: true;
+        ticketsCheckedCount: number;
+        betsCheckedCount: number;
+        winnersCount: number;
+        lostCount: number;
+        stillPendingCount: number;
+        exactWinnersCount: number;
+        last2WinnersCount: number;
+        totalEstimatedPayout: number;
+        missingGames: DrawGame[];
+        firestoreUpdatedCount: number;
+        firestoreFailedCount: number;
+        firestoreErrorMessage?: string;
+        noMatchWarning?: string;
+      }
+    | { ok: false; error: string }
+  >;
+  onDeleteDrawResult?: (
+    drawId: string,
+  ) => { ok: true; deletedDraw: DrawResult; resetBetCount: number } | { ok: false; error: string };
   onAddPastDrawResult: (input: {
     drawGame: DrawGame;
     drawDate: string;
@@ -97,7 +198,7 @@ interface AdminScreenProps {
   ) => { ok: true } | { ok: false; error: string };
   onVoidTicket: (
     ticketId: string,
-  ) => { ok: true; ticket: Ticket } | { ok: false; error: string };
+  ) => Promise<{ ok: true; ticket: Ticket } | { ok: false; error: string }>;
   onPayWinner: (
     ticketId: string,
   ) => { ok: true; payout: PayoutRecord } | { ok: false; error: string };
@@ -105,6 +206,54 @@ interface AdminScreenProps {
   onSaveLimits: (
     next: LimitSettings,
   ) => { ok: true } | { ok: false; error: string };
+  agents: AgentAccount[];
+  remittances: AgentRemittanceRecord[];
+  adminTransfers?: AdminTransferRecord[];
+  dailyHistory: AgentDailyHistoryRecord[];
+  verifications: AgentOpeningVerification[];
+  lastAutoCloseDate: string;
+  onVerifyOpening: (agent: {
+    agentKey: string;
+    agentCode: string;
+    agentName: string;
+    openingBalance: number;
+  }) => { ok: true } | { ok: false; error: string };
+  onRecordRemittance: (input: {
+    agentKey: string;
+    agentCode: string;
+    agentName: string;
+    amount: number;
+    note?: string;
+  }) => { ok: true; record: AgentRemittanceRecord } | { ok: false; error: string };
+  onRecordAdminTransfer?: (input: {
+    agentKey: string;
+    agentCode: string;
+    agentName: string;
+    amount: number;
+    method: AdminTransferMethod;
+    referenceNumber?: string;
+    transferredAt: string;
+    date: string;
+    note?: string;
+  }) => { ok: true; record: AdminTransferRecord } | { ok: false; error: string };
+  appUsers?: AppUser[];
+  auditLogs?: AuditLogEntry[];
+  currentUsername?: string;
+  onCreateAppUser?: (input: {
+    name: string;
+    username: string;
+    pin: string;
+    role: UserRole;
+    status: AppUserStatus;
+  }) => Promise<{ ok: true; user: AppUser } | { ok: false; error: string }>;
+  onResetAppUserPin?: (
+    userId: string,
+    newPin: string,
+  ) => Promise<{ ok: true; user: AppUser } | { ok: false; error: string }>;
+  onSetAppUserStatus?: (
+    userId: string,
+    nextStatus: AppUserStatus,
+  ) => { ok: true; user: AppUser } | { ok: false; error: string };
   sheetsProps: {
     user: User | null;
     accessToken: string | null;
@@ -140,15 +289,33 @@ export function AdminScreen({
   prizeRates,
   nowMs,
   onSaveDrawResult,
+  onSaveDrawResults,
+  onRecheckDraw,
+  onDeleteDrawResult,
   onAddPastDrawResult,
   onSavePrizeRates,
   onVoidTicket,
   onPayWinner,
   onCloseDay,
   onSaveLimits,
+  agents,
+  remittances,
+  adminTransfers = [],
+  dailyHistory,
+  verifications,
+  lastAutoCloseDate,
+  onVerifyOpening,
+  onRecordRemittance,
+  onRecordAdminTransfer,
+  appUsers,
+  auditLogs,
+  currentUsername = '',
+  onCreateAppUser,
+  onResetAppUserPin,
+  onSetAppUserStatus,
   sheetsProps,
 }: AdminScreenProps) {
-  const today = getTodayLocalDate();
+  const today = getTodayLocalDate(nowMs);
 
   // Firebase Email + Password login state
   const [loginEmail, setLoginEmail] = useState('');
@@ -156,17 +323,21 @@ export function AdminScreen({
   const [loginError, setLoginError] = useState('');
   const [isLoggingIn, setIsLoggingIn] = useState(false);
 
-  // Draw Result form state
+  // Draw Result form state (games auto-selected strictly from Date + Draw Time schedule)
   const [drawDate, setDrawDate] = useState(today);
   const [drawTime, setDrawTime] = useState<DrawTime>(() => getDefaultDrawTime());
-  const scheduledGames = useMemo(
+  const scheduledGames = useMemo<DrawGame[]>(
     () => getScheduledGames(drawDate, drawTime),
     [drawDate, drawTime],
   );
-  const [drawGame, setDrawGame] = useState<DrawGame>(() =>
-    getLast2GoverningGame(today, getDefaultDrawTime()),
+  const last2Game = useMemo<DrawGame>(
+    () => getLast2GoverningGame(drawDate, drawTime),
+    [drawDate, drawTime],
   );
-  const [winningNumber, setWinningNumber] = useState('');
+  const [winningNumbers, setWinningNumbers] = useState<Partial<Record<DrawGame, string>>>({});
+  const [confirmDeleteDrawId, setConfirmDeleteDrawId] = useState<string | null>(null);
+  const [isSavingDraw, setIsSavingDraw] = useState(false);
+  const [isRechecking, setIsRechecking] = useState(false);
   const [rateInputs, setRateInputs] = useState<Record<keyof PrizeRates, string>>({
     last2: String(prizeRates.last2),
     '3D': String(prizeRates['3D']),
@@ -231,17 +402,45 @@ export function AdminScreen({
   }, [prizeRates]);
 
   useEffect(() => {
-    if (!scheduledGames.includes(drawGame)) {
-      const nextGame = getLast2GoverningGame(drawDate, drawTime);
-      setDrawGame(scheduledGames.includes(nextGame) ? nextGame : scheduledGames[0]);
-      setWinningNumber('');
-    }
-  }, [scheduledGames, drawGame, drawDate, drawTime]);
+    setWinningNumbers((prev) => {
+      const next: Partial<Record<DrawGame, string>> = {};
+      for (const g of scheduledGames) {
+        const val = prev[g];
+        if (val) {
+          next[g] = val.slice(0, getRequiredDigitsForGame(g));
+        }
+      }
+      return next;
+    });
+  }, [scheduledGames]);
 
-  const requiredDigits = getRequiredDigitsForGame(drawGame);
-  const governsLast2 = isLast2GoverningDraw(drawDate, drawTime, drawGame);
-  const last2GameForSlot = getLast2GoverningGame(drawDate, drawTime);
+  const scheduleRuleDesc = getScheduleRuleDescription(drawDate, drawTime);
   const scheduleSummary = getDayScheduleSummary(drawDate);
+
+  const existingDrawsByGame = useMemo(() => {
+    const targetDate = normalizeDrawDate(drawDate);
+    const targetTime = normalizeDrawTime(drawTime) ?? drawTime;
+    const map = new Map<DrawGame, DrawResult>();
+    for (const d of draws) {
+      if (
+        !d.isManualHistory &&
+        normalizeDrawDate(d.drawDate) === targetDate &&
+        normalizeDrawTime(d.drawTime) === targetTime &&
+        d.drawGame
+      ) {
+        map.set(d.drawGame, d);
+      }
+    }
+    return map;
+  }, [draws, drawDate, drawTime]);
+
+  const existingDrawsForSlot = useMemo(
+    () =>
+      scheduledGames
+        .map((g) => existingDrawsByGame.get(g))
+        .filter((d): d is DrawResult => Boolean(d)),
+    [scheduledGames, existingDrawsByGame],
+  );
 
   const parsedLiveRates = useMemo<PrizeRates>(() => {
     const parse = (k: keyof PrizeRates): number => {
@@ -256,37 +455,49 @@ export function AdminScreen({
     };
   }, [rateInputs]);
 
+  const todayTrackerTotals = useMemo(
+    () =>
+      computeTrackerTotals(
+        computeAgentTrackerRows({
+          dateStr: today,
+          drawFilter: 'ALL',
+          tickets,
+          agents,
+          remittances,
+          adminTransfers,
+          dailyHistory,
+          verifications,
+        }),
+      ),
+    [today, tickets, agents, remittances, adminTransfers, dailyHistory, verifications],
+  );
+
   const stats = useMemo(() => {
-    const activeTodayTickets = tickets.filter(
-      (t) => t.date === today && t.status !== 'Voided',
-    );
-    const totalSalesToday = activeTodayTickets.reduce((s, t) => s + t.amount, 0);
-    const totalTicketsToday = activeTodayTickets.length;
     const totalWinners = tickets.filter((t) => t.status === 'WINNING').length;
     const totalPayouts = payouts.reduce((s, p) => s + p.amountPaid, 0);
     const payoutsToday = payouts
       .filter((p) => p.datePaid === today)
       .reduce((s, p) => s + p.amountPaid, 0);
-    const profitToday = totalSalesToday - payoutsToday;
+    const profitToday = todayTrackerTotals.grossSales - todayTrackerTotals.payoutsPaid;
     return {
-      totalSalesToday,
-      totalTicketsToday,
+      totalSalesToday: todayTrackerTotals.grossSales,
+      totalTicketsToday: todayTrackerTotals.ticketCount,
       totalWinners,
       totalPayouts,
       payoutsToday,
       profitToday,
     };
-  }, [tickets, payouts, today]);
+  }, [tickets, payouts, today, todayTrackerTotals]);
 
   const voidableTickets = useMemo(
     () =>
       tickets
+        .filter((ticket) => ticket.status !== 'Voided')
         .map((ticket) => ({
           ticket,
           info: getVoidWindowInfo(ticket, nowMs),
         }))
-        .filter(({ info }) => info.state === 'agent' || info.state === 'admin')
-        .sort((a, b) => a.info.adminRemainingMs - b.info.adminRemainingMs),
+        .sort((a, b) => b.ticket.createdAt.localeCompare(a.ticket.createdAt)),
     [tickets, nowMs],
   );
 
@@ -295,28 +506,51 @@ export function AdminScreen({
     [tickets],
   );
 
-  const pendingBetsForSlot = useMemo(() => {
+  // All non-voided bets for the selected Date + Draw Time (used for both new save & correction preview)
+  const slotBets = useMemo(() => {
+    const targetDate = normalizeDrawDate(drawDate);
+    const targetTime = normalizeDrawTime(drawTime) ?? drawTime;
     const list: {
       ticketId: string;
       buyerName: string;
+      agentLabel: string;
       bet: ReturnType<typeof getTicketBets>[number];
     }[] = [];
     for (const t of tickets) {
-      if (t.status === 'Voided') continue;
-      if (t.date !== drawDate) continue;
-      if (t.drawTime && t.drawTime !== drawTime) continue;
+      if (normalizeTicketStatusValue(t.status) === 'Voided') continue;
+      const tDate = normalizeDrawDate(t.date, t.drawAt ?? t.createdAt);
+      if (tDate !== targetDate) continue;
+      const tTime = normalizeDrawTime(t.drawTime, t.drawAt);
+      if (tTime && tTime !== targetTime) continue;
+      const agentLabel = t.agentName
+        ? t.agentCode
+          ? `${t.agentName} (${t.agentCode})`
+          : t.agentName
+        : t.agentCode || '—';
       for (const b of getTicketBets(t)) {
-        if (b.status === 'Pending') {
-          list.push({ ticketId: t.id, buyerName: t.buyerName, bet: b });
-        }
+        if (normalizeTicketStatusValue(b.status) === 'Voided') continue;
+        list.push({ ticketId: t.id, buyerName: t.buyerName, agentLabel, bet: b });
       }
     }
     return list;
   }, [tickets, drawDate, drawTime]);
 
+  const pendingBetsCount = useMemo(
+    () =>
+      slotBets.filter((item) => isUncheckedTicketStatus(item.bet.status)).length,
+    [slotBets],
+  );
+
   const livePreview = useMemo(() => {
-    const num = winningNumber.trim();
-    if (num.length !== requiredDigits || !/^\d+$/.test(num)) {
+    const validEntries: { drawGame: DrawGame; winningNumber: string }[] = [];
+    for (const g of scheduledGames) {
+      const raw = (winningNumbers[g] ?? '').trim();
+      const req = getRequiredDigitsForGame(g);
+      if (raw.length === req && /^\d+$/.test(raw)) {
+        validEntries.push({ drawGame: g, winningNumber: raw });
+      }
+    }
+    if (validEntries.length === 0) {
       return null;
     }
 
@@ -335,69 +569,177 @@ export function AdminScreen({
     const matches: {
       betId: string;
       ticketId: string;
+      agentLabel: string;
       buyerName: string;
       chosenNumber: string;
       betAmount: number;
       matchedTier: MatchTier;
+      winType: 'WINNER-EXACT' | 'WINNER-LAST2';
       prize: number;
     }[] = [];
     let totalChecked = 0;
+    let exactWinners = 0;
+    let last2Winners = 0;
     let totalPayout = 0;
 
-    for (const item of pendingBetsForSlot) {
-      const evaluation = evaluateBetAgainstDraw(
-        item.bet,
-        drawDate,
-        drawTime,
-        drawGame,
-        num,
-        parsedLiveRates,
-      );
-      if (!evaluation.checked) continue;
-      totalChecked += 1;
+    for (const entry of validEntries) {
+      for (const item of slotBets) {
+        const evaluation = evaluateBetAgainstDraw(
+          item.bet,
+          drawDate,
+          drawTime,
+          entry.drawGame,
+          entry.winningNumber,
+          parsedLiveRates,
+        );
+        if (!evaluation.checked) continue;
+        totalChecked += 1;
 
-      if (evaluation.won && evaluation.matchedTier) {
-        tierCounts[evaluation.matchedTier] += 1;
-        tierTotals[evaluation.matchedTier] += evaluation.prize;
-        totalPayout += evaluation.prize;
-        matches.push({
-          betId: item.bet.id,
-          ticketId: item.ticketId,
-          buyerName: item.buyerName,
-          chosenNumber: item.bet.chosenNumber,
-          betAmount: item.bet.amount,
-          matchedTier: evaluation.matchedTier,
-          prize: evaluation.prize,
-        });
+        if (evaluation.won && evaluation.matchedTier && evaluation.winType) {
+          tierCounts[evaluation.matchedTier] += 1;
+          tierTotals[evaluation.matchedTier] += evaluation.prize;
+          totalPayout += evaluation.prize;
+          if (evaluation.winType === 'WINNER-EXACT') {
+            exactWinners += 1;
+          } else {
+            last2Winners += 1;
+          }
+          matches.push({
+            betId: item.bet.id,
+            ticketId: item.ticketId,
+            agentLabel: item.agentLabel,
+            buyerName: item.buyerName,
+            chosenNumber: item.bet.chosenNumber,
+            betAmount: item.bet.amount,
+            matchedTier: evaluation.matchedTier,
+            winType: evaluation.winType,
+            prize: evaluation.prize,
+          });
+        }
       }
     }
 
-    const rank: Record<MatchTier, number> = {
-      '6D': 4,
-      '4D': 3,
-      '3D': 2,
-      'Last 2': 1,
-    };
-    matches.sort((a, b) => rank[b.matchedTier] - rank[a.matchedTier]);
+    matches.sort((a, b) =>
+      a.winType === b.winType
+        ? b.prize - a.prize
+        : a.winType === 'WINNER-EXACT'
+          ? -1
+          : 1,
+    );
+
+    const last2Entry = validEntries.find((e) => e.drawGame === last2Game) ?? null;
+    const stillMissingGames = scheduledGames.filter(
+      (g) => !validEntries.some((e) => e.drawGame === g) && !existingDrawsByGame.has(g),
+    );
 
     return {
-      winningNumber: num,
+      entries: validEntries,
+      last2Number: last2Entry ? last2Entry.winningNumber.slice(-2) : null,
+      stillMissingGames,
       totalChecked,
       totalWinners: matches.length,
+      exactWinners,
+      last2Winners,
       totalPayout,
       tierCounts,
       tierTotals,
       matches,
     };
   }, [
-    winningNumber,
-    requiredDigits,
-    pendingBetsForSlot,
+    winningNumbers,
+    scheduledGames,
+    last2Game,
+    existingDrawsByGame,
+    slotBets,
     drawDate,
     drawTime,
-    drawGame,
     parsedLiveRates,
   ]);
+
+  // Saved result breakdown for the currently selected Date + Draw Time
+  const savedSlotReport = useMemo(() => {
+    if (existingDrawsForSlot.length === 0) return null;
+    const winners: {
+      betId: string;
+      ticketId: string;
+      agentLabel: string;
+      buyerName: string;
+      chosenNumber: string;
+      betAmount: number;
+      winType: 'WINNER-EXACT' | 'WINNER-LAST2';
+      prize: number;
+      paid: boolean;
+    }[] = [];
+    let checked = 0;
+    let pendingCount = 0;
+    let exactWinners = 0;
+    let last2Winners = 0;
+    let totalPayout = 0;
+
+    const targetDate = normalizeDrawDate(drawDate);
+    const targetTime = normalizeDrawTime(drawTime) ?? drawTime;
+    for (const t of tickets) {
+      if (normalizeTicketStatusValue(t.status) === 'Voided') continue;
+      const tDate = normalizeDrawDate(t.date, t.drawAt ?? t.createdAt);
+      if (tDate !== targetDate) continue;
+      const tTime = normalizeDrawTime(t.drawTime, t.drawAt);
+      if (tTime && tTime !== targetTime) continue;
+      const agentLabel = t.agentName
+        ? t.agentCode
+          ? `${t.agentName} (${t.agentCode})`
+          : t.agentName
+        : t.agentCode || '—';
+      for (const b of getTicketBets(t)) {
+        const bStatus = normalizeTicketStatusValue(b.status);
+        if (bStatus === 'Voided') continue;
+        if (isUncheckedTicketStatus(bStatus)) {
+          pendingCount += 1;
+          continue;
+        }
+        checked += 1;
+        if (bStatus === 'WINNING') {
+          const wl = getBetWinLabel(b) ?? 'WINNER-EXACT';
+          if (wl === 'WINNER-EXACT') exactWinners += 1;
+          else last2Winners += 1;
+          totalPayout += Number(b.prizeWon) || 0;
+          winners.push({
+            betId: b.id,
+            ticketId: t.id,
+            agentLabel,
+            buyerName: t.buyerName,
+            chosenNumber: b.chosenNumber,
+            betAmount: b.amount,
+            winType: wl,
+            prize: Number(b.prizeWon) || 0,
+            paid: t.paid,
+          });
+        }
+      }
+    }
+
+    winners.sort((a, b) =>
+      a.winType === b.winType
+        ? b.prize - a.prize
+        : a.winType === 'WINNER-EXACT'
+          ? -1
+          : 1,
+    );
+
+    const last2Draw = existingDrawsByGame.get(last2Game) ?? null;
+    const missingGames = scheduledGames.filter((g) => !existingDrawsByGame.has(g));
+
+    return {
+      draws: existingDrawsForSlot,
+      last2Number: last2Draw ? last2Draw.winningNumber.slice(-2) : null,
+      missingGames,
+      pendingCount,
+      checked,
+      exactWinners,
+      last2Winners,
+      totalPayout,
+      winners,
+    };
+  }, [existingDrawsForSlot, existingDrawsByGame, scheduledGames, last2Game, drawDate, drawTime, tickets]);
 
   const winningTickets = useMemo(
     () =>
@@ -478,7 +820,7 @@ export function AdminScreen({
     setPrizeSaveMessage('Prize rates saved.');
   }
 
-  function handleDrawSubmit(e: FormEvent) {
+  async function handleDrawSubmit(e: FormEvent) {
     e.preventDefault();
     setDrawFeedback(null);
     setPrizeSaveMessage('');
@@ -488,11 +830,25 @@ export function AdminScreen({
       return;
     }
 
-    const trimmedNum = winningNumber.trim();
-    if (trimmedNum.length !== requiredDigits || !/^\d+$/.test(trimmedNum)) {
+    const toSave: { drawGame: DrawGame; winningNumber: string }[] = [];
+    for (const g of scheduledGames) {
+      const raw = (winningNumbers[g] ?? '').trim();
+      if (!raw) continue;
+      const req = getRequiredDigitsForGame(g);
+      if (raw.length !== req || !/^\d+$/.test(raw)) {
+        setDrawFeedback({
+          type: 'error',
+          message: `${g} Result must be exactly ${req} digits.`,
+        });
+        return;
+      }
+      toSave.push({ drawGame: g, winningNumber: raw });
+    }
+
+    if (toSave.length === 0) {
       setDrawFeedback({
         type: 'error',
-        message: `Winning Number for ${drawGame} must be exactly ${requiredDigits} digits.`,
+        message: `Please enter at least one result (${scheduledGames.map((g) => `${g} Result`).join(' or ')}).`,
       });
       return;
     }
@@ -503,37 +859,167 @@ export function AdminScreen({
       return;
     }
 
-    const res = onSaveDrawResult({
-      drawDate,
-      drawTime,
-      drawGame,
-      winningNumber: trimmedNum,
-      prizeRates: parsed.rates,
-    });
+    setIsSavingDraw(true);
+    try {
+      if (onSaveDrawResults) {
+        const res = await onSaveDrawResults({
+          drawDate,
+          drawTime,
+          results: toSave,
+          prizeRates: parsed.rates,
+        });
+        if (!res.ok) {
+          setDrawFeedback({ type: 'error', message: res.error });
+          return;
+        }
 
+        const totalWinners = res.slotSummary.winnersCount;
+        const totalLost = res.slotSummary.lostCount;
+        const totalChecked = res.slotSummary.ticketsCheckedCount;
+        const gameTags = res.results
+          .map((r) => {
+            const last2Text = r.draw.governsLast2
+              ? ` (Last2 ${r.draw.winningNumber.slice(-2)})`
+              : ' (Exact only)';
+            return r.corrected
+              ? `${r.draw.drawGame} ${r.previousWinningNumber}→${r.draw.winningNumber}${last2Text}`
+              : `${r.draw.drawGame} ${r.draw.winningNumber}${last2Text}`;
+          })
+          .join(' · ');
+
+        const pendingSuffix =
+          res.missingGames.length > 0
+            ? ` Waiting for ${res.missingGames.join(', ')} (${res.slotSummary.stillPendingCount} pending).`
+            : res.slotSummary.stillPendingCount > 0
+              ? ` Warning: ${res.slotSummary.stillPendingCount} still pending.`
+              : ' No Active/Pending tickets remain.';
+
+        const syncSuffix =
+          res.firestoreFailedCount > 0
+            ? ` Firestore error on ${res.firestoreFailedCount} ticket(s): ${res.firestoreErrorMessage ?? 'check permissions'}.`
+            : res.firestoreUpdatedCount > 0
+              ? ` Synced ${res.firestoreUpdatedCount} ticket(s) to Firestore.`
+              : '';
+
+        if (res.noMatchWarning) {
+          setDrawFeedback({
+            type: 'error',
+            message: `Result saved (${gameTags}). Checked 0 tickets, Winners 0, Lost 0. Warning: ${res.noMatchWarning}${syncSuffix}`,
+          });
+        } else {
+          setDrawFeedback({
+            type: res.firestoreFailedCount > 0 ? 'error' : 'success',
+            message: `Result saved. Checked ${totalChecked} tickets, Winners ${totalWinners}, Lost ${totalLost}. [${gameTags}]${pendingSuffix}${syncSuffix}`,
+          });
+        }
+        setWinningNumbers({});
+        return;
+      }
+
+      // Fallback if onSaveDrawResults not supplied (single entry)
+      const first = toSave[0];
+      const res = await onSaveDrawResult({
+        drawDate,
+        drawTime,
+        drawGame: first.drawGame,
+        winningNumber: first.winningNumber,
+        prizeRates: parsed.rates,
+      });
+      if (!res.ok) {
+        setDrawFeedback({ type: 'error', message: res.error });
+        return;
+      }
+      const checkedCount = res.ticketsCheckedCount ?? res.checkedCount;
+      const syncSuffix =
+        res.firestoreFailedCount && res.firestoreFailedCount > 0
+          ? ` Firestore error on ${res.firestoreFailedCount} ticket(s): ${res.firestoreErrorMessage ?? 'check permissions'}.`
+          : '';
+      if (res.noMatchWarning) {
+        setDrawFeedback({
+          type: 'error',
+          message: `Result saved. Checked 0 tickets, Winners 0, Lost 0. Warning: ${res.noMatchWarning}${syncSuffix}`,
+        });
+      } else {
+        setDrawFeedback({
+          type: res.firestoreFailedCount && res.firestoreFailedCount > 0 ? 'error' : 'success',
+          message: `Result saved. Checked ${checkedCount} tickets, Winners ${res.winnersCount}, Lost ${res.lostCount}.${syncSuffix}`,
+        });
+      }
+      setWinningNumbers({});
+    } finally {
+      setIsSavingDraw(false);
+    }
+  }
+
+  async function handleRecheckClick() {
+    if (!onRecheckDraw) return;
+    setDrawFeedback(null);
+    setPrizeSaveMessage('');
+    const parsed = parseAndValidateRateInputs();
+    const overrideRates = parsed.ok ? parsed.rates : undefined;
+    setIsRechecking(true);
+    try {
+      const res = await onRecheckDraw(drawDate, drawTime, overrideRates);
+      if (!res.ok) {
+        setDrawFeedback({ type: 'error', message: res.error });
+        return;
+      }
+      const pendingNote =
+        res.missingGames.length > 0
+          ? ` Waiting for ${res.missingGames.join(', ')} (${res.stillPendingCount} pending).`
+          : res.stillPendingCount > 0
+            ? ` Warning: ${res.stillPendingCount} still pending.`
+            : ' No Active/Pending tickets remain.';
+      const syncNote =
+        res.firestoreFailedCount > 0
+          ? ` Firestore error on ${res.firestoreFailedCount} ticket(s): ${res.firestoreErrorMessage ?? 'check permissions'}.`
+          : res.firestoreUpdatedCount > 0
+            ? ` Synced ${res.firestoreUpdatedCount} ticket(s) to Firestore.`
+            : '';
+
+      if (res.noMatchWarning) {
+        setDrawFeedback({
+          type: 'error',
+          message: `0 tickets checked, 0 winners, 0 lost. Warning: ${res.noMatchWarning}${syncNote}`,
+        });
+      } else {
+        setDrawFeedback({
+          type: res.firestoreFailedCount > 0 ? 'error' : 'success',
+          message: `${res.ticketsCheckedCount} tickets checked, ${res.winnersCount} winners, ${res.lostCount} lost.${pendingNote}${syncNote}`,
+        });
+      }
+    } finally {
+      setIsRechecking(false);
+    }
+  }
+
+  function handleConfirmDeleteDraw(drawId: string) {
+    if (!onDeleteDrawResult) return;
+    setDrawFeedback(null);
+    const res = onDeleteDrawResult(drawId);
+    setConfirmDeleteDrawId(null);
     if (!res.ok) {
       setDrawFeedback({ type: 'error', message: res.error });
       return;
     }
-
     setDrawFeedback({
       type: 'success',
-      message: `${res.draw.drawGame} draw saved for ${res.draw.drawDate} ${res.draw.drawTime} (Number ${res.draw.winningNumber}). ${res.winnersCount} winning ${res.winnersCount === 1 ? 'bet' : 'bets'} out of ${res.checkedCount} checked · Total prizes: ${formatMoney(res.totalEstimatedPayout)}.`,
+      message: `Deleted ${res.deletedDraw.drawGame ?? ''} result ${res.deletedDraw.winningNumber} for ${res.deletedDraw.drawDate} ${res.deletedDraw.drawTime ?? ''}. Reset ${res.resetBetCount} ${res.resetBetCount === 1 ? 'bet' : 'bets'} back to PENDING.`,
     });
-    setWinningNumber('');
   }
 
-  function handleConfirmVoid(ticketId: string) {
+  function handleConfirmVoid(ticketKey: string, ticketLabel: string) {
     setVoidFeedback(null);
-    const res = onVoidTicket(ticketId);
-    setConfirmVoidId(null);
-    if (!res.ok) {
-      setVoidFeedback({ type: 'error', message: res.error });
-      return;
-    }
-    setVoidFeedback({
-      type: 'success',
-      message: `Ticket ${ticketId} voided by Admin.`,
+    void onVoidTicket(ticketKey).then((res) => {
+      setConfirmVoidId(null);
+      if (!res.ok) {
+        setVoidFeedback({ type: 'error', message: res.error });
+        return;
+      }
+      setVoidFeedback({
+        type: 'success',
+        message: `Ticket ${ticketLabel} voided by Admin.`,
+      });
     });
   }
 
@@ -761,15 +1247,18 @@ export function AdminScreen({
   return (
     <div className="space-y-6">
       {/* Header */}
-      <div className="flex items-center justify-between gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold tracking-tight text-slate-900">
             Admin Panel
           </h1>
-          <p className="mt-0.5 flex items-center gap-1.5 text-sm text-slate-600">
-            <ShieldCheck className="h-4 w-4 text-emerald-700" aria-hidden="true" />
-            {adminEmail ? `Signed in as ${adminEmail}` : 'Authorized admin'}
-          </p>
+          <div className="mt-1 flex flex-wrap items-center gap-2 text-sm text-slate-600">
+            <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-emerald-50 px-2.5 py-0.5 text-xs font-bold text-emerald-800">
+              <ShieldCheck className="h-3.5 w-3.5 text-emerald-700" aria-hidden="true" />
+              Firebase Admin Connected
+            </span>
+            {adminEmail && <span className="text-xs text-slate-600">{adminEmail}</span>}
+          </div>
         </div>
         <button
           type="button"
@@ -781,33 +1270,84 @@ export function AdminScreen({
         </button>
       </div>
 
-      {/* a. Stats Cards */}
-      <section aria-label="Today statistics" className="grid grid-cols-2 gap-3 lg:grid-cols-4">
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
-          <p className="text-xs font-medium text-slate-500">Total Sales Today</p>
-          <p className="mt-1.5 font-mono text-2xl font-bold text-slate-900 tabular-nums">
-            {formatMoney(stats.totalSalesToday)}
+      {/* a. Stats Cards (matched to Admin Tracker for same date/data) */}
+      <section aria-label="Today statistics" className="grid grid-cols-2 gap-3 sm:grid-cols-4 lg:grid-cols-7 tabular-nums">
+        <div className="rounded-2xl border border-slate-200 bg-white p-4">
+          <p className="text-xs font-medium text-slate-500">Gross Today ({today})</p>
+          <p className="mt-1.5 font-mono text-xl font-bold text-slate-900">
+            {formatMoney(todayTrackerTotals.grossSales)}
           </p>
         </div>
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
-          <p className="text-xs font-medium text-slate-500">Total Tickets Today</p>
-          <p className="mt-1.5 font-mono text-2xl font-bold text-slate-900 tabular-nums">
-            {stats.totalTicketsToday}
+        <div className="rounded-2xl border border-slate-200 bg-white p-4">
+          <p className="text-xs font-medium text-slate-500">Commission (10%)</p>
+          <p className="mt-1.5 font-mono text-xl font-bold text-amber-800">
+            {formatMoney(todayTrackerTotals.commission)}
           </p>
         </div>
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
-          <p className="text-xs font-medium text-slate-500">Total Winners</p>
-          <p className="mt-1.5 font-mono text-2xl font-bold text-emerald-700 tabular-nums">
-            {stats.totalWinners}
+        <div className="rounded-2xl border border-slate-200 bg-white p-4">
+          <p className="text-xs font-medium text-slate-500">Net Sales</p>
+          <p className="mt-1.5 font-mono text-xl font-bold text-blue-900">
+            {formatMoney(todayTrackerTotals.netRemit)}
           </p>
         </div>
-        <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5">
-          <p className="text-xs font-medium text-slate-500">Total Payouts</p>
-          <p className="mt-1.5 font-mono text-2xl font-bold text-slate-900 tabular-nums">
-            {formatMoney(stats.totalPayouts)}
+        <div className="rounded-2xl border border-slate-200 bg-white p-4">
+          <p className="text-xs font-medium text-slate-500">Payouts Paid</p>
+          <p className="mt-1.5 font-mono text-xl font-bold text-slate-900">
+            {formatMoney(todayTrackerTotals.payoutsPaid)}
+          </p>
+        </div>
+        <div className="rounded-2xl border border-emerald-300 bg-emerald-50 p-4">
+          <p className="text-xs font-semibold text-emerald-800">Agent To Remit</p>
+          <p className="mt-1.5 font-mono text-xl font-bold text-emerald-900">
+            {formatMoney(todayTrackerTotals.agentToRemit)}
+          </p>
+        </div>
+        <div className="rounded-2xl border border-orange-300 bg-orange-50 p-4">
+          <p className="text-xs font-semibold text-orange-800">Admin To Transfer Pending</p>
+          <p className="mt-1.5 font-mono text-xl font-bold text-red-700">
+            {formatMoney(todayTrackerTotals.adminToTransferPending)}
+          </p>
+        </div>
+        <div className="col-span-2 rounded-2xl border border-blue-200 bg-blue-50 p-4 sm:col-span-1">
+          <p className="text-xs font-semibold text-blue-800">Admin Transferred</p>
+          <p className="mt-1.5 font-mono text-xl font-bold text-blue-950">
+            {formatMoney(todayTrackerTotals.adminTransferred)}
           </p>
         </div>
       </section>
+
+      {/* Version 10: Admin Tracker Table per Agent / Draw / Carryover / Opening Verification */}
+      <AdminTrackerPanel
+        tickets={tickets}
+        agents={agents}
+        remittances={remittances}
+        adminTransfers={adminTransfers}
+        dailyHistory={dailyHistory}
+        verifications={verifications}
+        nowMs={nowMs}
+        lastAutoCloseDate={lastAutoCloseDate}
+        onVerifyOpening={onVerifyOpening}
+        onRecordRemittance={onRecordRemittance}
+        onRecordAdminTransfer={onRecordAdminTransfer}
+        onPayWinner={onPayWinner}
+        onRunEndOfDay={handleCloseDayClick}
+      />
+
+      {appUsers &&
+        auditLogs &&
+        onCreateAppUser &&
+        onResetAppUserPin &&
+        onSetAppUserStatus && (
+          <AdminUsersPanel
+            users={appUsers}
+            auditLogs={auditLogs}
+            currentUsername={currentUsername}
+            nowMs={nowMs}
+            onCreateUser={onCreateAppUser}
+            onResetUserPin={onResetAppUserPin}
+            onSetUserStatus={onSetAppUserStatus}
+          />
+        )}
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
         {/* Left Column: Draw Result + Winning Tickets */}
@@ -885,85 +1425,113 @@ export function AdminScreen({
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                <div>
-                  <span className="block text-sm font-semibold text-slate-800">
-                    Scheduled Draw Game
-                  </span>
-                  <div
-                    role="group"
-                    aria-label="Select scheduled draw game"
-                    className={`mt-1.5 grid gap-1.5 ${
-                      scheduledGames.length > 1 ? 'grid-cols-2' : 'grid-cols-1'
-                    }`}
-                  >
-                    {scheduledGames.map((game) => {
-                      const active = drawGame === game;
-                      const includesLast2 = game === last2GameForSlot;
-                      return (
-                        <button
-                          key={game}
-                          type="button"
-                          onClick={() => {
-                            setDrawGame(game);
-                            setWinningNumber((prev) =>
-                              prev.slice(0, getRequiredDigitsForGame(game)),
-                            );
-                          }}
-                          className={`flex min-h-[50px] flex-col items-center justify-center rounded-xl border px-3 py-1.5 text-sm font-semibold transition-colors ${
-                            active
-                              ? 'border-blue-700 bg-blue-50 text-blue-800'
-                              : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+              <div className="rounded-xl border border-blue-200 bg-blue-50/70 px-3.5 py-2.5 text-xs text-blue-950">
+                <p className="font-bold">
+                  Scheduled Draws ({scheduledGames.join(' + ')})
+                </p>
+                <p className="mt-0.5 text-blue-900/90">{scheduleRuleDesc}</p>
+              </div>
+
+              <div
+                className={`grid grid-cols-1 gap-4 ${
+                  scheduledGames.length > 1 ? 'sm:grid-cols-2' : ''
+                }`}
+              >
+                {scheduledGames.map((g) => {
+                  const gDigits = getRequiredDigitsForGame(g);
+                  const isLast2Src = g === last2Game;
+                  const inputId = `winning-number-${g}`;
+                  const val = winningNumbers[g] ?? '';
+                  const existing = existingDrawsByGame.get(g);
+                  return (
+                    <div key={g}>
+                      <label
+                        htmlFor={inputId}
+                        className="flex flex-wrap items-center justify-between gap-1 text-sm font-semibold text-slate-800"
+                      >
+                        <span>
+                          {g} Result ({gDigits} digits)
+                        </span>
+                        <span
+                          className={`rounded px-1.5 py-0.5 text-[10px] font-semibold ${
+                            isLast2Src
+                              ? 'bg-emerald-100 text-emerald-900'
+                              : 'bg-slate-100 text-slate-600'
                           }`}
                         >
-                          <span>{game}</span>
-                          {includesLast2 && (
-                            <span className="text-[11px] font-medium opacity-80">
-                              Includes Last 2
-                            </span>
-                          )}
-                        </button>
-                      );
-                    })}
-                  </div>
-                  <p className="mt-1.5 text-xs text-slate-500">
-                    {governsLast2
-                      ? `Last 2 bets for ${drawTime} will auto-match this ${drawGame} result.`
-                      : `Last 2 bets for ${drawTime} will wait for the ${last2GameForSlot} draw.`}
-                  </p>
-                </div>
-
-                <div>
-                  <label
-                    htmlFor="winning-number"
-                    className="block text-sm font-semibold text-slate-800"
-                  >
-                    Winning Number ({drawGame} · {requiredDigits} digits)
-                  </label>
-                  <input
-                    id="winning-number"
-                    type="text"
-                    inputMode="numeric"
-                    maxLength={requiredDigits}
-                    value={winningNumber}
-                    onChange={(e) =>
-                      setWinningNumber(
-                        sanitizeLotteryNumberInput(e.target.value).slice(
-                          0,
-                          requiredDigits,
-                        ),
-                      )
-                    }
-                    placeholder={placeholderByGame[drawGame]}
-                    className="mt-1.5 block min-h-[50px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-center font-mono text-2xl font-bold tracking-[0.16em] text-slate-900 placeholder:tracking-normal placeholder:text-base placeholder:font-medium placeholder:text-slate-400 focus:border-blue-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-700/20 tabular-nums"
-                  />
-                  <p className="mt-1.5 text-xs text-slate-500 tabular-nums">
-                    {winningNumber.length === requiredDigits && governsLast2
-                      ? `Last 2 digits: ${winningNumber.slice(-2)}`
-                      : `Enter ${requiredDigits} digits for ${drawGame} (${pendingBetsForSlot.length} pending ${pendingBetsForSlot.length === 1 ? 'bet' : 'bets'} at ${drawTime})`}
-                  </p>
-                </div>
+                          {isLast2Src ? 'Governs Last 2' : 'Exact only (NO Last 2)'}
+                        </span>
+                      </label>
+                      <input
+                        id={inputId}
+                        type="text"
+                        inputMode="numeric"
+                        maxLength={gDigits}
+                        value={val}
+                        onChange={(e) =>
+                          setWinningNumbers((prev) => ({
+                            ...prev,
+                            [g]: sanitizeLotteryNumberInput(e.target.value).slice(
+                              0,
+                              gDigits,
+                            ),
+                          }))
+                        }
+                        placeholder={placeholderByGame[g]}
+                        className="mt-1.5 block min-h-[50px] w-full rounded-xl border border-slate-300 bg-slate-50 px-3 text-center font-mono text-2xl font-bold tracking-[0.16em] text-slate-900 placeholder:tracking-normal placeholder:text-base placeholder:font-medium placeholder:text-slate-400 focus:border-blue-700 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-700/20 tabular-nums"
+                      />
+                      <p className="mt-1.5 text-xs text-slate-500 tabular-nums">
+                        {val.length === gDigits
+                          ? isLast2Src
+                            ? `Last 2 digits: ${val.slice(-2)} · Will check ${g} Exact & Last 2`
+                            : `Will check ${g} Exact only (Last 2 comes from ${last2Game})`
+                          : existing
+                            ? `Saved: ${existing.winningNumber}${isLast2Src ? ` (Last2 ${existing.winningNumber.slice(-2)})` : ''} · Enter new to correct`
+                            : isLast2Src
+                              ? `Enter ${gDigits} digits (${g} Exact + Last 2)`
+                              : `Enter ${gDigits} digits (${g} Exact only)`}
+                      </p>
+                    </div>
+                  );
+                })}
               </div>
+
+              <p className="text-xs text-slate-500 tabular-nums">
+                {pendingBetsCount} pending / {slotBets.length} total active bets for {drawDate} {drawTime}.
+                {scheduledGames.length > 1
+                  ? ` You can save 3D alone first (${last2Game} Exact & Last 2 stay PENDING until ${last2Game} is entered), or enter both together.`
+                  : ''}
+              </p>
+
+              {existingDrawsForSlot.length > 0 && (
+                <div
+                  role="status"
+                  className="flex items-start gap-2.5 rounded-xl border border-amber-300 bg-amber-50 p-3 text-xs font-medium text-amber-900"
+                >
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
+                  <span>
+                    Saved for {drawDate} {drawTime}:{' '}
+                    {existingDrawsForSlot.map((d, idx) => (
+                      <span key={d.id}>
+                        {idx > 0 ? ' · ' : ''}
+                        {d.drawGame}{' '}
+                        <strong className="font-mono font-bold">{d.winningNumber}</strong>
+                        {d.drawGame === last2Game ? (
+                          <>
+                            {' '}
+                            (Last2:{' '}
+                            <strong className="font-mono font-bold">
+                              {d.winningNumber.slice(-2)}
+                            </strong>
+                            )
+                          </>
+                        ) : null}
+                      </span>
+                    ))}
+                    . Saving a filled game that already exists will <strong>correct</strong> it, re-check that game&apos;s bets, and log old vs new in Audit Log.
+                  </span>
+                </div>
+              )}
 
               <div className="border-t border-slate-100 pt-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
@@ -1031,74 +1599,102 @@ export function AdminScreen({
                 >
                   <div className="flex flex-wrap items-baseline justify-between gap-2">
                     <p className="text-sm font-semibold text-slate-900 tabular-nums">
-                      Auto-Match Preview · {drawGame} {drawTime}{' '}
-                      <span className="font-mono font-bold text-blue-700">
-                        {livePreview.winningNumber}
-                      </span>
+                      Auto-Match Preview · {drawTime}{' '}
+                      {livePreview.entries.map((e, idx) => (
+                        <span key={e.drawGame}>
+                          {idx > 0 ? ' · ' : ''}
+                          {e.drawGame}{' '}
+                          <span className="font-mono font-bold text-blue-700">
+                            {e.winningNumber}
+                          </span>
+                        </span>
+                      ))}{' '}
+                      {livePreview.last2Number ? (
+                        <span className="text-xs font-semibold text-slate-600">
+                          (Last 2 from {last2Game}:{' '}
+                          <span className="font-mono text-slate-900">
+                            {livePreview.last2Number}
+                          </span>
+                          )
+                        </span>
+                      ) : (
+                        <span className="text-xs font-semibold text-amber-700">
+                          (Last 2 stays PENDING until {last2Game} is entered)
+                        </span>
+                      )}
                     </p>
                     <p className="text-xs text-slate-600 tabular-nums">
                       {livePreview.totalWinners} winning / {livePreview.totalChecked} checked
                     </p>
                   </div>
+                  {livePreview.stillMissingGames.length > 0 && (
+                    <p className="text-xs font-medium text-amber-800">
+                      Not entered yet: {livePreview.stillMissingGames.join(', ')} (those bets and{' '}
+                      {livePreview.stillMissingGames.includes(last2Game) ? 'Last 2 ' : ''}
+                      stay PENDING).
+                    </p>
+                  )}
 
                   <div className="grid grid-cols-2 gap-2 text-xs tabular-nums sm:grid-cols-4">
-                    {TIER_SUMMARY_KEYS.map((tier) => {
-                      const count = livePreview.tierCounts[tier];
-                      const subtotal = livePreview.tierTotals[tier];
-                      const active = count > 0;
-                      return (
-                        <div
-                          key={tier}
-                          className={`rounded-lg border px-2.5 py-2 ${
-                            active
-                              ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
-                              : 'border-slate-200 bg-white text-slate-500'
-                          }`}
-                        >
-                          <p className="font-semibold">{tier}</p>
-                          <p className="mt-0.5 font-mono font-bold">
-                            {count} {count === 1 ? 'win' : 'wins'}
-                          </p>
-                          <p className="font-mono text-[11px] opacity-80">
-                            {formatMoney(subtotal)}
-                          </p>
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  <div className="flex items-center justify-between border-t border-slate-200 pt-2.5 text-sm tabular-nums">
-                    <span className="font-medium text-slate-700">
-                      Estimated Total Payout
-                    </span>
-                    <span className="font-mono text-base font-bold text-emerald-800">
-                      {formatMoney(livePreview.totalPayout)}
-                    </span>
+                    <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2">
+                      <p className="font-semibold text-slate-500">Checked</p>
+                      <p className="mt-0.5 font-mono text-sm font-bold text-slate-900">
+                        {livePreview.totalChecked}
+                      </p>
+                    </div>
+                    <div
+                      className={`rounded-lg border px-2.5 py-2 ${
+                        livePreview.exactWinners > 0
+                          ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                          : 'border-slate-200 bg-white text-slate-500'
+                      }`}
+                    >
+                      <p className="font-semibold">Exact Winners</p>
+                      <p className="mt-0.5 font-mono text-sm font-bold">
+                        {livePreview.exactWinners}
+                      </p>
+                    </div>
+                    <div
+                      className={`rounded-lg border px-2.5 py-2 ${
+                        livePreview.last2Winners > 0
+                          ? 'border-emerald-300 bg-emerald-50 text-emerald-900'
+                          : 'border-slate-200 bg-white text-slate-500'
+                      }`}
+                    >
+                      <p className="font-semibold">Last 2 Winners</p>
+                      <p className="mt-0.5 font-mono text-sm font-bold">
+                        {livePreview.last2Winners}
+                      </p>
+                    </div>
+                    <div className="rounded-lg border border-slate-200 bg-white px-2.5 py-2">
+                      <p className="font-semibold text-slate-500">Total Payout</p>
+                      <p className="mt-0.5 font-mono text-sm font-bold text-emerald-800">
+                        {formatMoney(livePreview.totalPayout)}
+                      </p>
+                    </div>
                   </div>
 
                   {livePreview.matches.length > 0 ? (
-                    <ul className="max-h-52 divide-y divide-slate-200/80 overflow-y-auto border-t border-slate-200 pt-1 text-xs tabular-nums">
+                    <ul className="max-h-56 divide-y divide-slate-200/80 overflow-y-auto border-t border-slate-200 pt-1 text-xs tabular-nums">
                       {livePreview.matches.map((m) => (
                         <li
                           key={m.betId}
-                          className="flex items-center justify-between gap-2 py-2"
+                          className="flex flex-wrap items-center justify-between gap-2 py-2"
                         >
-                          <div className="min-w-0 truncate text-slate-800">
+                          <div className="min-w-0 text-slate-800">
                             <span className="font-mono font-bold text-slate-900">
                               {m.chosenNumber}
                             </span>
                             <span aria-hidden="true"> · </span>
-                            <span>{formatMoney(m.betAmount)}</span>
+                            <span>Bet {formatMoney(m.betAmount)}</span>
                             <span aria-hidden="true"> · </span>
                             <span className="font-medium">{m.buyerName}</span>
                             <span aria-hidden="true"> · </span>
-                            <span className="text-slate-500 font-mono">
-                              {m.ticketId}
-                            </span>
+                            <span className="text-slate-600">Agent: {m.agentLabel}</span>
                           </div>
                           <div className="flex items-center gap-2 shrink-0">
                             <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-semibold text-emerald-900">
-                              {m.matchedTier}
+                              {m.winType}
                             </span>
                             <span className="font-mono font-bold text-emerald-800">
                               +{formatMoney(m.prize)}
@@ -1110,20 +1706,204 @@ export function AdminScreen({
                   ) : (
                     <p className="border-t border-slate-200 pt-2 text-xs text-slate-600">
                       {livePreview.totalChecked === 0
-                        ? `No pending ${drawGame}${governsLast2 ? ' or Last 2' : ''} bets found for ${drawDate} ${drawTime}.`
-                        : 'No pending bets match this winning number.'}
+                        ? `No active tickets found for ${drawDate} ${drawTime}.`
+                        : 'No bets match this winning number.'}
                     </p>
                   )}
                 </div>
               )}
 
-              <button
-                type="submit"
-                className="flex min-h-[50px] w-full items-center justify-center rounded-xl bg-blue-700 px-6 text-base font-semibold text-white transition-colors hover:bg-blue-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 focus-visible:ring-offset-2 active:scale-[0.99]"
-              >
-                Save Draw Result
-              </button>
+              <div className="flex flex-col gap-2.5 sm:flex-row">
+                <button
+                  type="submit"
+                  disabled={isSavingDraw || isRechecking}
+                  className="flex min-h-[50px] flex-1 items-center justify-center rounded-xl bg-blue-700 px-6 text-base font-semibold text-white transition-colors hover:bg-blue-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-slate-400 active:scale-[0.99]"
+                >
+                  {isSavingDraw
+                    ? 'Saving & Checking...'
+                    : existingDrawsForSlot.some(
+                          (d) =>
+                            (winningNumbers[d.drawGame ?? '3D'] ?? '').trim().length >
+                            0,
+                        )
+                      ? 'Update & Re-Check Result'
+                      : 'Save Result'}
+                </button>
+                {onRecheckDraw && (
+                  <button
+                    type="button"
+                    onClick={() => void handleRecheckClick()}
+                    disabled={isSavingDraw || isRechecking}
+                    className="flex min-h-[50px] items-center justify-center rounded-xl border border-amber-400 bg-amber-50 px-5 text-sm font-semibold text-amber-950 transition-colors hover:bg-amber-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-500 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 whitespace-nowrap active:scale-[0.99]"
+                  >
+                    {isRechecking
+                      ? 'Rechecking...'
+                      : 'Recheck Tickets for this Draw'}
+                  </button>
+                )}
+              </div>
             </form>
+
+            {savedSlotReport && (
+              <div className="mt-5 rounded-xl border border-emerald-200 bg-emerald-50/50 p-4 space-y-3">
+                <div className="flex flex-col gap-2">
+                  <div>
+                    <p className="text-sm font-bold text-emerald-950 tabular-nums">
+                      Saved Results · {drawDate} {drawTime}
+                      {savedSlotReport.missingGames.length > 0 && (
+                        <span className="ml-2 rounded bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-900">
+                          Waiting: {savedSlotReport.missingGames.join(', ')} ({savedSlotReport.pendingCount} pending)
+                        </span>
+                      )}
+                    </p>
+                  </div>
+                  <div className="space-y-1.5">
+                    {savedSlotReport.draws.map((d) => {
+                      const dIsLast2 = d.drawGame === last2Game;
+                      return (
+                        <div
+                          key={d.id}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-200/80 bg-white px-3 py-2 text-xs tabular-nums"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="font-bold text-slate-900">{d.drawGame}:</span>
+                            <span className="font-mono text-sm font-bold text-blue-800">
+                              {d.winningNumber}
+                            </span>
+                            {dIsLast2 ? (
+                              <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-900">
+                                Last 2: {d.winningNumber.slice(-2)}
+                              </span>
+                            ) : (
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[11px] font-medium text-slate-600">
+                                Exact only
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (d.drawGame) {
+                                  setWinningNumbers((prev) => ({
+                                    ...prev,
+                                    [d.drawGame!]: d.winningNumber,
+                                  }));
+                                }
+                                setDrawFeedback(null);
+                              }}
+                              className="min-h-[30px] rounded-lg border border-blue-300 bg-white px-2.5 text-xs font-semibold text-blue-800 hover:bg-blue-50 whitespace-nowrap"
+                            >
+                              Edit {d.drawGame}
+                            </button>
+                            {onDeleteDrawResult &&
+                              (confirmDeleteDrawId === d.id ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleConfirmDeleteDraw(d.id)}
+                                    className="min-h-[30px] rounded-lg bg-red-700 px-2.5 text-xs font-semibold text-white hover:bg-red-800 whitespace-nowrap"
+                                  >
+                                    Confirm Delete
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteDrawId(null)}
+                                    className="min-h-[30px] rounded-lg border border-slate-300 bg-white px-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                                  >
+                                    Cancel
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteDrawId(d.id)}
+                                  className="min-h-[30px] rounded-lg border border-red-200 bg-white px-2.5 text-xs font-semibold text-red-700 hover:bg-red-50 whitespace-nowrap"
+                                >
+                                  Delete
+                                </button>
+                              ))}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2 text-xs tabular-nums sm:grid-cols-4">
+                  <div className="rounded-lg border border-emerald-200 bg-white px-2.5 py-2">
+                    <p className="font-semibold text-slate-500">Tickets Checked</p>
+                    <p className="mt-0.5 font-mono text-sm font-bold text-slate-900">
+                      {savedSlotReport.checked}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-emerald-200 bg-white px-2.5 py-2">
+                    <p className="font-semibold text-slate-500">Exact Winners</p>
+                    <p className="mt-0.5 font-mono text-sm font-bold text-emerald-800">
+                      {savedSlotReport.exactWinners}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-emerald-200 bg-white px-2.5 py-2">
+                    <p className="font-semibold text-slate-500">Last 2 Winners</p>
+                    <p className="mt-0.5 font-mono text-sm font-bold text-emerald-800">
+                      {savedSlotReport.last2Winners}
+                    </p>
+                  </div>
+                  <div className="rounded-lg border border-emerald-200 bg-white px-2.5 py-2">
+                    <p className="font-semibold text-slate-500">Total Payout</p>
+                    <p className="mt-0.5 font-mono text-sm font-bold text-emerald-800">
+                      {formatMoney(savedSlotReport.totalPayout)}
+                    </p>
+                  </div>
+                </div>
+
+                {savedSlotReport.winners.length > 0 ? (
+                  <div>
+                    <p className="mb-1.5 text-xs font-semibold text-emerald-950">
+                      Winning Tickets ({savedSlotReport.winners.length})
+                    </p>
+                    <ul className="max-h-60 divide-y divide-emerald-200/70 overflow-y-auto rounded-lg border border-emerald-200 bg-white px-3 text-xs tabular-nums">
+                      {savedSlotReport.winners.map((w) => (
+                        <li
+                          key={w.betId}
+                          className="flex flex-wrap items-center justify-between gap-2 py-2"
+                        >
+                          <div className="min-w-0">
+                            <span className="font-mono font-bold text-slate-900">
+                              {w.chosenNumber}
+                            </span>
+                            <span aria-hidden="true"> · </span>
+                            <span className="font-medium text-slate-800">
+                              {w.buyerName}
+                            </span>
+                            <span aria-hidden="true"> · </span>
+                            <span className="text-slate-600">
+                              Agent: {w.agentLabel}
+                            </span>
+                            <span aria-hidden="true"> · </span>
+                            <span className="text-slate-600">
+                              Bet {formatMoney(w.betAmount)}
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="rounded bg-emerald-100 px-1.5 py-0.5 font-semibold text-emerald-900">
+                              {w.winType}
+                            </span>
+                            <span className="font-mono font-bold text-emerald-800">
+                              +{formatMoney(w.prize)}
+                            </span>
+                          </div>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : (
+                  <p className="text-xs text-slate-600">
+                    No winning tickets for this draw result.
+                  </p>
+                )}
+              </div>
+            )}
 
             {recentDraws.length > 0 && (
               <div className="mt-5 border-t border-slate-100 pt-4">
@@ -1134,12 +1914,24 @@ export function AdminScreen({
                   {recentDraws.map((d) => (
                     <li
                       key={d.id}
-                      className="flex flex-col gap-1 py-2.5 tabular-nums sm:flex-row sm:items-center sm:justify-between"
+                      className="flex flex-col gap-2 py-2.5 tabular-nums sm:flex-row sm:items-center sm:justify-between"
                     >
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-sm font-bold text-slate-900">
                           {d.winningNumber}
                         </span>
+                        {!d.isManualHistory &&
+                        d.drawTime &&
+                        d.drawGame &&
+                        isLast2GoverningDraw(d.drawDate, d.drawTime, d.drawGame) ? (
+                          <span className="rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-emerald-800 border border-emerald-200">
+                            Last2: {d.winningNumber.slice(-2)}
+                          </span>
+                        ) : !d.isManualHistory && d.drawTime && d.drawGame ? (
+                          <span className="rounded bg-slate-50 px-1.5 py-0.5 text-[11px] font-medium text-slate-600 border border-slate-200">
+                            Exact only
+                          </span>
+                        ) : null}
                         <span className="text-xs font-semibold text-slate-700">
                           {d.drawGame ?? 'Draw'}
                         </span>
@@ -1148,13 +1940,60 @@ export function AdminScreen({
                           {d.drawTime ? ` · ${d.drawTime}` : ''}
                         </span>
                       </div>
-                      <span className="text-xs text-slate-600">
-                        {d.isManualHistory
-                          ? d.winnersCount === 0
-                            ? `${formatMoney(d.prizeAmount)} · No winner, prize carried over`
-                            : `${formatMoney(d.prizeAmount)} · ${d.winnersCount} ${d.winnersCount === 1 ? 'winner' : 'winners'}`
-                          : `${d.winnersCount} won / ${d.checkedCount} checked${typeof d.totalEstimatedPayout === 'number' ? ` · Total ${formatMoney(d.totalEstimatedPayout)}` : ''}`}
-                      </span>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-xs text-slate-600">
+                          {d.isManualHistory
+                            ? d.winnersCount === 0
+                              ? `${formatMoney(d.prizeAmount)} · No winner, prize carried over`
+                              : `${formatMoney(d.prizeAmount)} · ${d.winnersCount} ${d.winnersCount === 1 ? 'winner' : 'winners'}`
+                            : `${d.exactWinnersCount ?? 0} Exact · ${d.last2WinnersCount ?? 0} Last2 / ${d.checkedCount} checked${typeof d.totalEstimatedPayout === 'number' ? ` · ${formatMoney(d.totalEstimatedPayout)}` : ''}`}
+                        </span>
+                        {!d.isManualHistory && d.drawTime && (
+                          <div className="flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setDrawDate(d.drawDate);
+                                setDrawTime(d.drawTime!);
+                                if (d.drawGame) {
+                                  setWinningNumbers({ [d.drawGame]: d.winningNumber });
+                                }
+                                setDrawFeedback(null);
+                              }}
+                              className="min-h-[28px] rounded-md border border-slate-300 bg-white px-2 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                            >
+                              View / Edit
+                            </button>
+                            {onDeleteDrawResult &&
+                              (confirmDeleteDrawId === d.id ? (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleConfirmDeleteDraw(d.id)}
+                                    className="min-h-[28px] rounded-md bg-red-700 px-2 text-[11px] font-semibold text-white hover:bg-red-800 whitespace-nowrap"
+                                  >
+                                    Confirm
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteDrawId(null)}
+                                    className="min-h-[28px] rounded-md border border-slate-300 bg-white px-2 text-[11px] font-semibold text-slate-700 hover:bg-slate-50 whitespace-nowrap"
+                                  >
+                                    Cancel
+                                  </button>
+                                </>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => setConfirmDeleteDrawId(d.id)}
+                                  className="min-h-[28px] rounded-md border border-red-200 bg-white px-2 text-[11px] font-semibold text-red-700 hover:bg-red-50 whitespace-nowrap"
+                                >
+                                  Delete
+                                </button>
+                              ))}
+                          </div>
+                        )}
+                      </div>
                     </li>
                   ))}
                 </ul>
@@ -1326,13 +2165,24 @@ export function AdminScreen({
 
           {/* d. Winning Tickets & Pay Winner */}
           <section className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6">
-            <div className="flex items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-lg font-bold text-slate-900">
                 Winning Tickets
               </h2>
-              <span className="text-xs font-medium text-slate-500 tabular-nums">
-                {winningTickets.filter((t) => !t.paid).length} unpaid · {winningTickets.length} total
-              </span>
+              <div className="flex flex-wrap items-center gap-2 text-xs tabular-nums">
+                <span className="rounded-md border border-red-200 bg-red-50 px-2 py-0.5 font-bold text-red-800">
+                  Unpaid Total:{' '}
+                  {formatMoney(
+                    winningTickets
+                      .filter((t) => !t.paid)
+                      .reduce((sum, t) => sum + (Number(t.prizeWon) || 0), 0),
+                  )}
+                </span>
+                <span className="font-medium text-slate-500">
+                  {winningTickets.filter((t) => !t.paid).length} unpaid ·{' '}
+                  {winningTickets.length} total
+                </span>
+              </div>
             </div>
 
             {payoutFeedback && (
@@ -1368,12 +2218,12 @@ export function AdminScreen({
                       ? winningBets.map((b) => b.chosenNumber).join(', ')
                       : ticket.chosenNumber;
                   const matchSummary = winningBets
-                    .filter((b) => b.matchedTier)
-                    .map((b) => `${b.chosenNumber} (${b.matchedTier})`)
+                    .map((b) => `${b.chosenNumber} (${getBetWinLabel(b) ?? b.matchedTier ?? 'WINNING'})`)
                     .join(', ');
+                  const ticketKey = getTicketKey(ticket);
                   return (
                     <li
-                      key={ticket.id}
+                      key={ticketKey}
                       className="flex flex-col gap-3 py-4 first:pt-1 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
                     >
                       <div className="flex items-center gap-3 min-w-0">
@@ -1399,16 +2249,21 @@ export function AdminScreen({
                       </div>
 
                       {ticket.paid ? (
-                        <div className="inline-flex min-h-[44px] items-center justify-center rounded-xl border border-emerald-200 bg-emerald-50 px-4 text-sm font-semibold text-emerald-800 whitespace-nowrap shrink-0">
-                          Paid {ticket.paidAt ? `(${ticket.paidAt})` : ''}
+                        <div className="inline-flex min-h-[44px] flex-col items-center justify-center rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-1 text-center text-xs font-semibold text-emerald-800 whitespace-nowrap shrink-0">
+                          <span>PAID</span>
+                          {ticket.paidAt ? (
+                            <span className="font-mono text-[10px] font-medium text-emerald-700">
+                              {formatPaidDateTime(ticket.paidAt)}
+                            </span>
+                          ) : null}
                         </div>
                       ) : (
                         <button
                           type="button"
-                          onClick={() => handlePayClick(ticket.id)}
+                          onClick={() => handlePayClick(ticketKey)}
                           className="inline-flex min-h-[46px] items-center justify-center rounded-xl bg-emerald-700 px-5 text-sm font-semibold text-white transition-colors hover:bg-emerald-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-700 focus-visible:ring-offset-2 active:scale-[0.98] whitespace-nowrap shrink-0"
                         >
-                          Pay Winner
+                          Mark PAID
                         </button>
                       )}
                     </li>
@@ -1431,14 +2286,14 @@ export function AdminScreen({
           <section className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6">
             <div className="flex items-center justify-between gap-2">
               <h2 className="text-lg font-bold text-slate-900">
-                Void Tickets (30m)
+                Void Tickets
               </h2>
               <span className="text-xs font-medium text-slate-500 tabular-nums">
-                {voidableTickets.length} eligible · {voidedCount} voided
+                {voidableTickets.length} active · {voidedCount} voided
               </span>
             </div>
             <p className="mt-1 text-xs text-slate-600">
-              Agents can void within 3 min. Admin can void up to 30 min after submission; after 30 min tickets lock permanently.
+              Agents can void one line within 3 min and before draw cut-off. Admin can void anytime.
             </p>
 
             {voidFeedback && (
@@ -1461,15 +2316,16 @@ export function AdminScreen({
 
             {voidableTickets.length === 0 ? (
               <p className="mt-4 text-sm text-slate-500">
-                No pending tickets are currently within the 30-minute void window.
+                No active tickets available to void.
               </p>
             ) : (
               <ul className="mt-3 divide-y divide-slate-100">
                 {voidableTickets.map(({ ticket, info }) => {
                   const bets = getTicketBets(ticket);
-                  const isConfirming = confirmVoidId === ticket.id;
+                  const ticketKey = getTicketKey(ticket);
+                  const isConfirming = confirmVoidId === ticketKey;
                   return (
-                    <li key={ticket.id} className="py-3 first:pt-1 last:pb-0">
+                    <li key={ticketKey} className="py-3 first:pt-1 last:pb-0">
                       <div className="flex items-start justify-between gap-3">
                         <div className="min-w-0">
                           <p className="truncate text-sm font-semibold text-slate-900">
@@ -1484,7 +2340,11 @@ export function AdminScreen({
                             {ticket.drawTime ? ` · ${ticket.drawTime}` : ''}
                           </p>
                           <p className="mt-0.5 text-[11px] font-medium text-amber-800 tabular-nums">
-                            Locks in {formatDurationShort(info.adminRemainingMs)}
+                            {info.agentCanVoid
+                              ? `Agent void: ${formatDurationShort(info.agentRemainingMs)} left`
+                              : !info.isBeforeCutoff
+                                ? 'Past draw cut-off (Admin can void)'
+                                : 'Agent window expired (Admin can void)'}
                           </p>
                         </div>
 
@@ -1492,7 +2352,7 @@ export function AdminScreen({
                           <div className="flex items-center gap-1.5 shrink-0">
                             <button
                               type="button"
-                              onClick={() => handleConfirmVoid(ticket.id)}
+                              onClick={() => handleConfirmVoid(ticketKey, ticket.id)}
                               className="min-h-[36px] rounded-lg bg-red-700 px-3 text-xs font-semibold text-white hover:bg-red-800 whitespace-nowrap"
                             >
                               Confirm
@@ -1508,7 +2368,7 @@ export function AdminScreen({
                         ) : (
                           <button
                             type="button"
-                            onClick={() => setConfirmVoidId(ticket.id)}
+                            onClick={() => setConfirmVoidId(ticketKey)}
                             className="inline-flex min-h-[38px] items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 text-xs font-semibold text-red-700 hover:bg-red-50 whitespace-nowrap shrink-0"
                           >
                             <Ban className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />

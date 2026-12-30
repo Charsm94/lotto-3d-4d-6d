@@ -63,10 +63,16 @@ export function GoogleSheetsCard({
     setIsSigningIn(true);
     try {
       await onSignIn();
-    } catch {
-      setLocalError(
-        'Sign-in was cancelled or blocked. Please allow pop-ups and try again.',
-      );
+    } catch (err) {
+      const code =
+        typeof err === 'object' && err !== null && 'code' in err
+          ? String((err as { code?: unknown }).code ?? '')
+          : '';
+      const message =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Google sign-in failed.';
+      setLocalError(code && !message.includes(code) ? `${code}: ${message}` : message);
     } finally {
       setIsSigningIn(false);
     }

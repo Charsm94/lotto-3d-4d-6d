@@ -84,6 +84,7 @@ export function PayoutsScreen({ payouts, onGoAdmin }: PayoutsScreenProps) {
                   <th className="px-5 py-3.5">Winner Name</th>
                   <th className="px-5 py-3.5">Number</th>
                   <th className="px-5 py-3.5">Date Paid</th>
+                  <th className="px-5 py-3.5">Agent</th>
                   <th className="px-5 py-3.5 text-right">Amount Paid</th>
                 </tr>
               </thead>
@@ -103,6 +104,20 @@ export function PayoutsScreen({ payouts, onGoAdmin }: PayoutsScreenProps) {
                     </td>
                     <td className="px-5 py-4 text-slate-600 tabular-nums">
                       {record.datePaid}
+                    </td>
+                    <td className="px-5 py-4 text-xs text-slate-600">
+                      {record.agentName || record.agentCode ? (
+                        <>
+                          {record.agentName || ''}
+                          {record.agentCode ? (
+                            <span className="ml-1 font-mono font-semibold text-slate-800">
+                              ({record.agentCode})
+                            </span>
+                          ) : null}
+                        </>
+                      ) : (
+                        '—'
+                      )}
                     </td>
                     <td className="px-5 py-4 text-right font-mono text-base font-bold text-emerald-800 tabular-nums">
                       {formatMoney(record.amountPaid)}
@@ -130,6 +145,15 @@ export function PayoutsScreen({ payouts, onGoAdmin }: PayoutsScreenProps) {
                     <span className="font-mono font-semibold">#{record.chosenNumber}</span>
                     <span aria-hidden="true"> · </span>
                     <span>{record.datePaid}</span>
+                    {(record.agentCode || record.agentName) && (
+                      <>
+                        <span aria-hidden="true"> · </span>
+                        <span>
+                          {record.agentName ?? ''}
+                          {record.agentCode ? ` (${record.agentCode})` : ''}
+                        </span>
+                      </>
+                    )}
                   </p>
                 </div>
                 <span className="font-mono text-base font-bold text-emerald-800 whitespace-nowrap shrink-0 tabular-nums">

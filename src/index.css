@@ -63,3 +63,20 @@
     padding: 0;
   }
 }
+
+/* Keep host-injected Netlify badge hidden or unobtrusive so it never covers buttons */
+[id*="netlify" i],
+[class*="netlify" i],
+iframe[src*="netlify" i],
+a[href*="netlify.com" i][style*="fixed"],
+div[style*="z-index"][style*="position: fixed"] > a[href*="netlify.com" i] {
+  display: none !important;
+  visibility: hidden !important;
+  opacity: 0 !important;
+  pointer-events: none !important;
+  width: 0 !important;
+  height: 0 !important;
+  max-width: 0 !important;
+  max-height: 0 !important;
+  overflow: hidden !important;
+}

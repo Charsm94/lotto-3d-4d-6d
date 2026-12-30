@@ -1,6 +1,22 @@
-export type TabId = 'buy' | 'tickets' | 'history' | 'admin' | 'payouts';
+export type TabId =
+  | 'home'
+  | 'check'
+  | 'calculator'
+  | 'daily-sales'
+  | 'sales-admin'
+  | 'buy'
+  | 'tickets'
+  | 'history'
+  | 'admin'
+  | 'payouts';
 
-export type TicketStatus = 'Pending' | 'WINNING' | 'Losing' | 'Voided';
+export type TicketStatus =
+  | 'Pending'
+  | 'Active'
+  | 'Partially Voided'
+  | 'WINNING'
+  | 'Losing'
+  | 'Voided';
 
 export type DrawTime = '2PM' | '5PM' | '9PM';
 
@@ -12,14 +28,22 @@ export type VoidActor = 'Agent' | 'Admin';
 
 export const DRAW_TIMES: DrawTime[] = ['2PM', '5PM', '9PM'];
 
+export type BetType = 'exact' | 'last2';
+
+export type WinLabel = 'WINNER-EXACT' | 'WINNER-LAST2';
+
 export interface TicketBet {
   id: string;
   chosenNumber: string; // 2, 3, 4, or 6 digits depending on draw schedule
+  betType?: BetType; // 'exact' | 'last2' (inferred from length if omitted on legacy bets)
   amount: number;
   status: TicketStatus;
   prizeWon: number;
   matchedTier?: MatchTier;
   matchedGame?: DrawGame;
+  winType?: WinLabel;
+  voidedAt?: string;
+  voidedBy?: VoidActor;
 }
 
 export interface Ticket {
@@ -28,10 +52,13 @@ export interface Ticket {
   buyerName: string;
   buyerPhone: string;
   chosenNumber: string; // Primary (first) bet number
-  amount: number; // Total amount across all bets
+  amount: number; // Total amount across remaining non-voided bets
+  totalAmount?: number; // Firestore totalAmount = sum of non-voided bets
   bets: TicketBet[];
   date: string; // YYYY-MM-DD local date
   drawTime?: DrawTime; // '2PM' | '5PM' | '9PM'
+  drawAt?: string; // ISO string converted from Firestore Timestamp
+  cutoffAt?: string; // ISO string converted from Firestore Timestamp (drawAt - 30 min)
   createdAt: string; // ISO string
   status: TicketStatus; // Rolled-up status
   prizeWon: number; // Total prize won across all winning bets
@@ -41,12 +68,16 @@ export interface Ticket {
   voidedBy?: VoidActor;
   printCount?: number; // 1 = original printed, 2 = 1 duplicate printed (max allowed)
   lastPrintedAt?: string;
+  agentCode?: string;
+  agentName?: string;
 }
 
 export interface BetDraft {
   key: string;
   chosenNumber: string;
   amount: string;
+  betType?: BetType;
+  betGame?: DrawGame;
 }
 
 export interface BuyTicketDraft {
@@ -65,6 +96,8 @@ export interface PayoutRecord {
   amountPaid: number;
   datePaid: string; // YYYY-MM-DD local date
   createdAt: string;
+  agentCode?: string;
+  agentName?: string;
 }
 
 export interface DayCloseRecord {
@@ -76,6 +109,8 @@ export interface DayCloseRecord {
   ticketCount: number;
   winnerCount: number;
   closedAt: string;
+  agentCode?: string;
+  agentName?: string;
 }
 
 /**
@@ -106,10 +141,13 @@ export interface DrawResult {
   prizeRates?: PrizeRates;
   governsLast2?: boolean;
   winnersCount: number;
+  exactWinnersCount?: number;
+  last2WinnersCount?: number;
   checkedCount: number;
   totalEstimatedPayout?: number;
   isManualHistory?: boolean;
   savedAt: string;
+  updatedAt?: string;
 }
 
 export interface LimitSettings {
@@ -121,3 +159,220 @@ export const DEFAULT_LIMITS: LimitSettings = {
   maxBetPerNumber: 5000,
   dailyLimit: 50000,
 };
+
+export interface DailySalesRecord {
+  id: string;
+  date: string; // YYYY-MM-DD (Philippine Time)
+  agentCode?: string;
+  agentName: string;
+  deviceId: string;
+  gross: number;
+  commission: number; // 10% of gross
+  net: number; // gross - commission
+  hasWinner: boolean;
+  winnerName: string;
+  winnerGame: MatchTier | '';
+  winnerPayout: number;
+  adminDeductedPayout: number;
+  amountToRemit: number; // net - winnerPayout - adminDeductedPayout
+  previousRemitEntered: number | null;
+  carryOverVerified: boolean;
+  createdAt: string;
+}
+
+export interface AdminDeductionRecord {
+  id: string;
+  dailySalesId: string;
+  date: string;
+  amount: number;
+  winnerName: string;
+  game: MatchTier | '';
+  note: string;
+  previousRemit: number;
+  newRemit: number;
+  createdAt: string;
+  agentCode?: string;
+  agentName?: string;
+}
+
+export type AgentStatus = 'Active' | 'Inactive';
+
+export interface AgentAccount {
+  agentCode: string; // e.g., MARIA-001
+  fullName: string;
+  pin: string; // 4 digits
+  phone: string;
+  status: AgentStatus;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface AgentLoginRecord {
+  id: string;
+  agentCode?: string;
+  fullName: string;
+  deviceId: string;
+  registeredAt: string;
+  syncedToSheets?: boolean;
+}
+
+export interface AgentRemittanceRecord {
+  id: string;
+  date: string; // YYYY-MM-DD (PHT)
+  agentKey: string; // normalized agentCode or fallback key
+  agentCode: string;
+  agentName: string;
+  amount: number;
+  note?: string;
+  createdAt: string; // ISO string
+}
+
+export interface AgentOpeningVerification {
+  date: string; // YYYY-MM-DD (PHT)
+  agentKey: string;
+  agentCode: string;
+  agentName: string;
+  openingBalance: number;
+  verifiedAt: string; // ISO string
+}
+
+export interface AgentDrawStats {
+  grossSales: number;
+  commission: number;
+  netRemit: number;
+  ticketCount: number;
+}
+
+export interface AgentDailyHistoryRecord {
+  id: string;
+  date: string; // YYYY-MM-DD (PHT)
+  agentKey: string;
+  agentCode: string;
+  agentName: string;
+  grossSales: number;
+  commission: number;
+  netRemit: number;
+  payoutsPaid: number;
+  unpaidPayouts: number;
+  previousBalance: number;
+  balanceAfterPayout?: number;
+  adminTransferred?: number;
+  agentToRemit?: number;
+  adminToTransferPending?: number;
+  remitted: number;
+  remainingBalance: number;
+  openingVerified: boolean;
+  ticketCount: number;
+  byDraw: Record<DrawTime, AgentDrawStats>;
+  closedAt: string; // ISO string
+  isAutoClosed: boolean;
+}
+
+export interface AgentTrackerRow {
+  agentKey: string;
+  agentCode: string;
+  agentName: string;
+  status: AgentStatus;
+  grossSales: number;
+  commission: number;
+  netRemit: number; // Net Sales = Gross - 10% Commission
+  ticketCount: number;
+  payoutsPaid: number;
+  unpaidPayouts: number;
+  winningCount: number;
+  unpaidWinningCount: number;
+  balanceAfterPayout: number; // Net Sales - Payouts Paid By Agent
+  adminTransferred: number; // Sum of Admin transfers for this agent on date (NOT sales, NO commission)
+  agentToRemit: number; // Positive balance owed by Agent (0 when negative)
+  adminToTransferPending: number; // Absolute value of negative balance owed by Admin (0 when positive)
+  previousBalance: number;
+  remitted: number;
+  remainingBalance: number; // Signed balance carried to next day (positive = Agent owes, negative = Admin owes)
+  openingVerified: boolean;
+  openingVerifiedAt?: string;
+  byDraw: Record<DrawTime, AgentDrawStats>;
+  totalToday: AgentDrawStats;
+}
+
+export type AdminTransferMethod = 'GCash' | 'Bank' | 'Cash';
+
+export interface AdminTransferRecord {
+  id: string;
+  date: string; // YYYY-MM-DD (PHT)
+  agentKey: string;
+  agentCode: string;
+  agentName: string;
+  amount: number; // Positive transfer amount (NOT sales, NO commission)
+  method: AdminTransferMethod;
+  referenceNumber?: string;
+  transferredAt: string; // ISO string
+  note?: string;
+  recordedBy: string;
+  createdAt: string; // ISO string
+}
+
+export type UserRole = 'Admin' | 'Agent';
+
+export type AppUserStatus = 'Active' | 'Blocked';
+
+export interface AppUser {
+  id: string;
+  name: string;
+  username: string; // normalized lowercase for lookup
+  pinHash: string; // salted hash (never stores raw PIN)
+  pinSalt: string;
+  role: UserRole;
+  status: AppUserStatus;
+  mustChangePin: boolean;
+  failedAttempts: number;
+  lockedUntilMs: number; // epoch ms (0 when not locked)
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface ActiveUserSession {
+  userId: string;
+  username: string;
+  name: string;
+  role: UserRole;
+  mustChangePin: boolean;
+  loggedInAt: string;
+  lastActivityMs: number;
+}
+
+export type AuditAction =
+  | 'LOGIN'
+  | 'LOGIN_FAILED'
+  | 'LOGIN_LOCKED'
+  | 'LOGIN_BLOCKED'
+  | 'LOGOUT'
+  | 'AUTO_LOGOUT'
+  | 'FORCE_LOGOUT_BLOCKED'
+  | 'USER_CREATE'
+  | 'PIN_RESET'
+  | 'PIN_CHANGE'
+  | 'USER_BLOCK'
+  | 'USER_UNBLOCK'
+  | 'TICKET_VOID'
+  | 'BET_VOID'
+  | 'TICKET_EDIT'
+  | 'DRAW_SAVE'
+  | 'DRAW_DELETE'
+  | 'PAYOUT'
+  | 'ADMIN_TRANSFER'
+  | 'ADMIN_LOCK'
+  | 'ACCESS_DENIED'
+  | 'REMITTANCE'
+  | 'OPENING_VERIFY';
+
+export interface AuditLogEntry {
+  id: string;
+  action: AuditAction;
+  username: string;
+  role: UserRole | 'System';
+  targetUsername?: string;
+  details: string;
+  timestamp: string; // ISO string
+}
+
+

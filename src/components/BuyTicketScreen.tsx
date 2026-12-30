@@ -12,6 +12,8 @@ import {
 import {
   DRAW_TIMES,
   type BetDraft,
+  type BetType,
+  type DrawGame,
   type DrawTime,
   type LimitSettings,
   type PrizeRates,
@@ -22,16 +24,18 @@ import {
   formatDurationShort,
   formatMoney,
   formatPhilippineClock,
-  getAllowedDigitLengths,
   getAllowedGamesLabel,
   getDayScheduleSummary,
   getDefaultDrawTime,
   getDrawCutoffInfo,
-  getGameLabelForNumberLength,
   getLast2GoverningGame,
   getNumberScheduleError,
   getPrintStatus,
+  getRequiredDigitsForGame,
+  getScheduleRuleDescription,
+  getScheduledGames,
   getTicketBets,
+  getTicketKey,
   getTodayLocalDate,
   getVoidWindowInfo,
   loadBuyDraft,
@@ -51,13 +55,13 @@ interface BuyTicketScreenProps {
     buyerName: string;
     buyerPhone: string;
     drawTime: DrawTime;
-    bets: { chosenNumber: string; amount: number }[];
+    bets: { chosenNumber: string; amount: number; betType: BetType }[];
   }) =>
     | { ok: true; ticket: Ticket; printed?: boolean; printWarning?: string }
     | { ok: false; error: string };
   onVoidTicket: (
     ticketId: string,
-  ) => { ok: true; ticket: Ticket } | { ok: false; error: string };
+  ) => Promise<{ ok: true; ticket: Ticket } | { ok: false; error: string }>;
   onPrintTicket: (
     ticketId: string,
   ) => Promise<
@@ -84,6 +88,8 @@ function createEmptyBet(): BetDraft {
     key: `bet-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     chosenNumber: '',
     amount: '',
+    betType: 'exact',
+    betGame: '3D',
   };
 }
 
@@ -126,14 +132,23 @@ export function BuyTicketScreen({
     initialDraft?.betRows?.length ? initialDraft.betRows : [createEmptyBet()],
   );
   const [error, setError] = useState('');
-  const [savedTicketId, setSavedTicketId] = useState<string | null>(null);
+  const [savedTicketRef, setSavedTicketRef] = useState<{
+    id: string;
+    createdAt: string;
+    docId?: string;
+  } | null>(null);
   const [confirmVoidSaved, setConfirmVoidSaved] = useState(false);
 
-  const savedTicket = useMemo(
-    () =>
-      savedTicketId ? tickets.find((t) => t.id === savedTicketId) ?? null : null,
-    [savedTicketId, tickets],
-  );
+  const savedTicket = useMemo(() => {
+    if (!savedTicketRef) return null;
+    return (
+      tickets.find(
+        (t) =>
+          (savedTicketRef.docId && t.docId === savedTicketRef.docId) ||
+          (t.id === savedTicketRef.id && t.createdAt === savedTicketRef.createdAt),
+      ) ?? null
+    );
+  }, [savedTicketRef, tickets]);
 
   // Autosave unfinished entry draft into localStorage
   const isDirty = hasDraftContent(buyerName, buyerPhone, betRows);
@@ -152,9 +167,10 @@ export function BuyTicketScreen({
   }, [buyerName, buyerPhone, drawTime, betRows, isDirty]);
 
   const cutoffInfo = getDrawCutoffInfo(today, drawTime, nowMs);
-  const allowedLengths = getAllowedDigitLengths(today, drawTime);
-  const maxAllowedDigits = Math.max(...allowedLengths);
+  const scheduledGames = getScheduledGames(today, drawTime);
+  const last2Game = getLast2GoverningGame(today, drawTime);
   const allowedGamesLabel = getAllowedGamesLabel(today, drawTime);
+  const scheduleRuleDesc = getScheduleRuleDescription(today, drawTime);
 
   const activeTodayTickets = useMemo(
     () => tickets.filter((t) => t.date === today && t.status !== 'Voided'),
@@ -190,16 +206,34 @@ export function BuyTicketScreen({
     [betRows],
   );
 
-  const last2GameForSelectedSlot = getLast2GoverningGame(today, drawTime);
   const scheduleSummary = getDayScheduleSummary(today);
 
   const recentTickets = [...tickets]
     .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
     .slice(0, 4);
 
+  function resolveRowBetOption(row: BetDraft): { betType: BetType; game: DrawGame } {
+    if (row.betType === 'last2') {
+      return { betType: 'last2', game: last2Game };
+    }
+    if (row.betType === 'exact' && row.betGame && scheduledGames.includes(row.betGame)) {
+      return { betType: 'exact', game: row.betGame };
+    }
+    if (row.chosenNumber.length === 2 && !row.betType) {
+      return { betType: 'last2', game: last2Game };
+    }
+    if (row.chosenNumber.length === 4 && scheduledGames.includes('4D')) {
+      return { betType: 'exact', game: '4D' };
+    }
+    if (row.chosenNumber.length === 6 && scheduledGames.includes('6D')) {
+      return { betType: 'exact', game: '6D' };
+    }
+    return { betType: 'exact', game: scheduledGames[0] ?? '3D' };
+  }
+
   function updateBetRow(
     key: string,
-    patch: Partial<Pick<BetDraft, 'chosenNumber' | 'amount'>>,
+    patch: Partial<Pick<BetDraft, 'chosenNumber' | 'amount' | 'betType' | 'betGame'>>,
   ) {
     setBetRows((prev) =>
       prev.map((row) => (row.key === key ? { ...row, ...patch } : row)),
@@ -229,36 +263,27 @@ export function BuyTicketScreen({
     return Math.max(0, limits.maxBetPerNumber - existing);
   }
 
-  function getPotentialWinLabel(chosenNumber: string, amountStr: string): string | null {
-    const len = chosenNumber.length;
-    if (!allowedLengths.includes(len)) return null;
+  function getPotentialWinLabel(
+    rowBetType: BetType,
+    rowGame: DrawGame,
+    chosenNumber: string,
+    amountStr: string,
+  ): string | null {
+    const requiredLen = rowBetType === 'last2' ? 2 : getRequiredDigitsForGame(rowGame);
+    if (chosenNumber.length !== requiredLen) return null;
     const amt = Number(amountStr);
-    if (len === 2) {
+    if (rowBetType === 'last2') {
       const rate = prizeRates.last2;
       if (amountStr.trim() && Number.isFinite(amt) && amt > 0) {
-        return `Last 2 win: ${formatMoney(amt * rate)} (×${formatMoney(rate)})`;
+        return `Last 2 (${last2Game}) win: ${formatMoney(amt * rate)} (×${formatMoney(rate)})`;
       }
-      return `Last 2 rate: 1 → ${formatMoney(rate)}`;
+      return `Last 2 (${last2Game}) rate: 1 → ${formatMoney(rate)}`;
     }
-    if (len === 3) {
-      const rate = prizeRates['3D'];
-      if (amountStr.trim() && Number.isFinite(amt) && amt > 0) {
-        return `3D win: ${formatMoney(amt * rate)} · Last 2: ${formatMoney(amt * prizeRates.last2)}`;
-      }
-      return `3D rate: 1 → ${formatMoney(rate)} · Last 2: ${formatMoney(prizeRates.last2)}`;
-    }
-    if (len === 4) {
-      const rate = prizeRates['4D'];
-      if (amountStr.trim() && Number.isFinite(amt) && amt > 0) {
-        return `4D win: ${formatMoney(amt * rate)} · Last 2: ${formatMoney(amt * prizeRates.last2)}`;
-      }
-      return `4D rate: 1 → ${formatMoney(rate)} · Last 2: ${formatMoney(prizeRates.last2)}`;
-    }
-    const rate = prizeRates['6D'];
+    const rate = prizeRates[rowGame];
     if (amountStr.trim() && Number.isFinite(amt) && amt > 0) {
-      return `6D win: ${formatMoney(amt * rate)} · Last 2: ${formatMoney(amt * prizeRates.last2)}`;
+      return `${rowGame} Exact win: ${formatMoney(amt * rate)} (×${formatMoney(rate)})`;
     }
-    return `6D rate: 1 → ${formatMoney(rate)} · Last 2: ${formatMoney(prizeRates.last2)}`;
+    return `${rowGame} Exact rate: 1 → ${formatMoney(rate)}`;
   }
 
   function handleSubmit(e: FormEvent) {
@@ -281,16 +306,31 @@ export function BuyTicketScreen({
       return;
     }
 
-    const parsedBets: { chosenNumber: string; amount: number }[] = [];
+    const parsedBets: { chosenNumber: string; amount: number; betType: BetType }[] = [];
     for (let i = 0; i < betRows.length; i += 1) {
       const row = betRows[i];
+      const { betType: rowBetType, game: rowGame } = resolveRowBetOption(row);
+      const requiredLen =
+        rowBetType === 'last2' ? 2 : getRequiredDigitsForGame(rowGame);
       const trimmedNumber = row.chosenNumber.trim();
       const parsedAmount = Number(row.amount);
       const prefix = betRows.length > 1 ? `Bet #${i + 1}: ` : '';
 
-      const schedErr = getNumberScheduleError(trimmedNumber, today, drawTime);
+      const schedErr = getNumberScheduleError(
+        trimmedNumber,
+        today,
+        drawTime,
+        rowBetType,
+      );
       if (schedErr) {
         setError(`${prefix}${schedErr}`);
+        return;
+      }
+
+      if (trimmedNumber.length !== requiredLen) {
+        setError(
+          `${prefix}${rowBetType === 'last2' ? 'Last 2' : `${rowGame} Exact`} must be exactly ${requiredLen} digits.`,
+        );
         return;
       }
 
@@ -299,7 +339,11 @@ export function BuyTicketScreen({
         return;
       }
 
-      parsedBets.push({ chosenNumber: trimmedNumber, amount: parsedAmount });
+      parsedBets.push({
+        chosenNumber: trimmedNumber,
+        amount: parsedAmount,
+        betType: rowBetType,
+      });
     }
 
     const result = onBuyTicket({
@@ -314,7 +358,11 @@ export function BuyTicketScreen({
       return;
     }
 
-    setSavedTicketId(result.ticket.id);
+    setSavedTicketRef({
+      id: result.ticket.id,
+      createdAt: result.ticket.createdAt,
+      docId: result.ticket.docId,
+    });
     if (result.printWarning) {
       setError(result.printWarning);
     }
@@ -327,19 +375,18 @@ export function BuyTicketScreen({
   function handleVoidSavedClick() {
     if (!savedTicket) return;
     setError('');
-    const res = onVoidTicket(savedTicket.id);
-    if (!res.ok) {
-      setError(res.error);
+    void onVoidTicket(getTicketKey(savedTicket)).then((res) => {
       setConfirmVoidSaved(false);
-      return;
-    }
-    setConfirmVoidSaved(false);
+      if (!res.ok) {
+        setError(res.error);
+      }
+    });
   }
 
   function handlePrintSavedClick() {
     if (!savedTicket) return;
     setError('');
-    void onPrintTicket(savedTicket.id).then((res) => {
+    void onPrintTicket(getTicketKey(savedTicket)).then((res) => {
       if (!res.ok) {
         setError(res.error);
       }
@@ -484,7 +531,7 @@ export function BuyTicketScreen({
                       <ArrowRight className="h-4 w-4 shrink-0" aria-hidden="true" />
                     </button>
 
-                    {savedVoidInfo?.state === 'agent' && (
+                    {savedBets.length === 1 && savedVoidInfo?.agentCanVoid && (
                       confirmVoidSaved ? (
                         <span className="inline-flex items-center gap-2">
                           <button
@@ -508,7 +555,8 @@ export function BuyTicketScreen({
                           onClick={() => setConfirmVoidSaved(true)}
                           className="inline-flex min-h-[36px] items-center gap-1.5 rounded-lg border border-red-200 bg-white px-3 text-xs font-semibold text-red-700 hover:bg-red-50 whitespace-nowrap tabular-nums"
                         >
-                          Void ({formatDurationShort(savedVoidInfo.agentRemainingMs)})
+                          Void ({formatDurationShort(savedVoidInfo.agentRemainingMs)}
+                          {savedVoidInfo.agentDeadlineType === 'cutoff' ? ' cut-off' : ''})
                         </button>
                       )
                     )}
@@ -593,7 +641,7 @@ export function BuyTicketScreen({
                   </span>
                   <span aria-hidden="true">·</span>
                   <span>
-                    Last 2 matches <strong className="font-semibold text-slate-800">{last2GameForSelectedSlot}</strong>
+                    Draw: <strong className="font-semibold text-slate-800">{scheduleRuleDesc}</strong>
                   </span>
                 </p>
               )}
@@ -642,17 +690,25 @@ export function BuyTicketScreen({
                 const isFirst = index === 0;
                 const numberId = isFirst ? 'chosen-number' : `chosen-number-${index + 1}`;
                 const amountId = isFirst ? 'bet-amount' : `bet-amount-${index + 1}`;
+                const { betType: rowBetType, game: rowGame } = resolveRowBetOption(row);
+                const requiredLen =
+                  rowBetType === 'last2' ? 2 : getRequiredDigitsForGame(rowGame);
+                const typeLabel =
+                  rowBetType === 'last2'
+                    ? `Last 2 (from ${last2Game})`
+                    : `${rowGame} Exact`;
                 const schedError =
-                  row.chosenNumber.length >= 2
-                    ? getNumberScheduleError(row.chosenNumber, today, drawTime)
+                  row.chosenNumber.length > 0 && row.chosenNumber.length !== requiredLen
+                    ? getNumberScheduleError(row.chosenNumber, today, drawTime, rowBetType)
                     : null;
                 const isAllowed =
-                  row.chosenNumber.length >= 2 && !schedError;
-                const gameLabel = getGameLabelForNumberLength(row.chosenNumber.length);
+                  row.chosenNumber.length === requiredLen && !schedError;
                 const remaining = isAllowed
                   ? getRemainingForNumber(row.chosenNumber)
                   : limits.maxBetPerNumber;
                 const potentialWin = getPotentialWinLabel(
+                  rowBetType,
+                  rowGame,
                   row.chosenNumber,
                   row.amount,
                 );
@@ -669,8 +725,7 @@ export function BuyTicketScreen({
                     {betRows.length > 1 && (
                       <div className="mb-2.5 flex items-center justify-between gap-2">
                         <span className="text-xs font-semibold text-slate-600">
-                          Bet #{index + 1}
-                          {gameLabel ? ` · ${gameLabel}` : ''}
+                          Bet #{index + 1} · {typeLabel}
                         </span>
                         <button
                           type="button"
@@ -684,34 +739,84 @@ export function BuyTicketScreen({
                       </div>
                     )}
 
+                    {/* Bet Type selector: ONLY allowed types for selected schedule */}
+                    <div className="mb-3">
+                      <span className="block text-xs font-semibold text-slate-700">
+                        Bet Type ({drawTime})
+                      </span>
+                      <div
+                        role="group"
+                        aria-label={`Bet type for bet ${index + 1}`}
+                        className={`mt-1 grid gap-1.5 rounded-xl bg-slate-100 p-1 ${
+                          scheduledGames.length > 1 ? 'grid-cols-3' : 'grid-cols-2'
+                        }`}
+                      >
+                        {scheduledGames.map((g) => {
+                          const gDigits = getRequiredDigitsForGame(g);
+                          const isSelected = rowBetType === 'exact' && rowGame === g;
+                          return (
+                            <button
+                              key={g}
+                              type="button"
+                              onClick={() =>
+                                updateBetRow(row.key, {
+                                  betType: 'exact',
+                                  betGame: g,
+                                  chosenNumber: row.chosenNumber.slice(0, gDigits),
+                                })
+                              }
+                              className={`min-h-[40px] rounded-lg px-2.5 text-xs font-semibold transition-colors whitespace-nowrap sm:text-sm ${
+                                isSelected
+                                  ? 'bg-white text-blue-700 shadow-sm'
+                                  : 'text-slate-600 hover:text-slate-900'
+                              }`}
+                            >
+                              {g} Exact ({gDigits}d)
+                            </button>
+                          );
+                        })}
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateBetRow(row.key, {
+                              betType: 'last2',
+                              betGame: last2Game,
+                              chosenNumber: row.chosenNumber.slice(-2),
+                            })
+                          }
+                          className={`min-h-[40px] rounded-lg px-2.5 text-xs font-semibold transition-colors whitespace-nowrap sm:text-sm ${
+                            rowBetType === 'last2'
+                              ? 'bg-white text-blue-700 shadow-sm'
+                              : 'text-slate-600 hover:text-slate-900'
+                          }`}
+                        >
+                          Last 2 ({last2Game})
+                        </button>
+                      </div>
+                    </div>
+
                     <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                       <div>
                         <label
                           htmlFor={numberId}
                           className="block text-sm font-semibold text-slate-800"
                         >
-                          Chosen Number ({allowedGamesLabel})
+                          Chosen Number ({typeLabel})
                         </label>
                         <input
                           id={numberId}
                           type="text"
                           inputMode="numeric"
-                          maxLength={maxAllowedDigits}
+                          maxLength={requiredLen}
                           value={row.chosenNumber}
                           onChange={(e) =>
                             updateBetRow(row.key, {
                               chosenNumber: sanitizeLotteryNumberInput(
                                 e.target.value,
-                              ).slice(0, maxAllowedDigits),
+                              ).slice(0, requiredLen),
                             })
                           }
-                          placeholder={
-                            maxAllowedDigits === 3
-                              ? '2 or 3 digits'
-                              : maxAllowedDigits === 4
-                                ? '2, 3, or 4 digits'
-                                : '2, 3, or 6 digits'
-                          }
+                          placeholder={`${requiredLen} digits`}
                           className={`mt-1.5 block min-h-[56px] w-full rounded-xl border px-3 text-center font-mono text-2xl font-bold tracking-[0.14em] text-slate-900 placeholder:tracking-normal placeholder:text-base placeholder:font-medium placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 tabular-nums ${
                             schedError
                               ? 'border-red-400 bg-red-50 focus:border-red-600 focus:ring-red-600/20'
@@ -725,8 +830,8 @@ export function BuyTicketScreen({
                         ) : (
                           <p className="mt-1.5 text-xs text-slate-500 tabular-nums">
                             {isAllowed
-                              ? `${gameLabel} · Left: ${formatMoney(remaining)} / ${formatMoney(limits.maxBetPerNumber)}`
-                              : `Max ${formatMoney(limits.maxBetPerNumber)} per number`}
+                              ? `${typeLabel} · Left: ${formatMoney(remaining)} / ${formatMoney(limits.maxBetPerNumber)}`
+                              : `Enter ${requiredLen} digits · Max ${formatMoney(limits.maxBetPerNumber)} per number`}
                           </p>
                         )}
                       </div>
@@ -848,13 +953,16 @@ export function BuyTicketScreen({
 
           <div className="mt-4 border-t border-slate-100 pt-3 text-xs text-slate-600 space-y-1">
             <p>
-              <strong className="font-semibold text-slate-800">3D:</strong> Every day · 2PM, 5PM, 9PM
+              <strong className="font-semibold text-slate-800">2PM &amp; 5PM daily:</strong> 3D Exact, Last 2 (from 3D)
             </p>
             <p>
-              <strong className="font-semibold text-slate-800">4D:</strong> Mon, Wed, Fri · 9PM
+              <strong className="font-semibold text-slate-800">9PM Mon / Wed / Fri:</strong> 3D Exact, 4D Exact, Last 2 (from 4D only)
             </p>
             <p>
-              <strong className="font-semibold text-slate-800">6D:</strong> Tue, Thu, Sat · 9PM
+              <strong className="font-semibold text-slate-800">9PM Tue / Thu / Sat:</strong> 3D Exact, 6D Exact, Last 2 (from 6D only)
+            </p>
+            <p>
+              <strong className="font-semibold text-slate-800">9PM Sunday:</strong> 3D Exact, Last 2 (from 3D)
             </p>
             <p>
               <strong className="font-semibold text-slate-800">Cut-off:</strong> 30 min before every draw
@@ -931,7 +1039,7 @@ export function BuyTicketScreen({
                 const extraCount = bets.length - 1;
                 return (
                   <li
-                    key={ticket.id}
+                    key={getTicketKey(ticket)}
                     className="flex items-center justify-between gap-3 py-3 first:pt-1 last:pb-0"
                   >
                     <div className="flex min-w-0 items-center gap-3">
