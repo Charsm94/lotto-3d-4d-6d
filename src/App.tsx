@@ -240,6 +240,14 @@ function parseTimestampToIso(value: unknown): string | undefined {
       return undefined;
     }
   }
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    try {
+      const d = new Date(value);
+      if (!Number.isNaN(d.getTime())) return d.toISOString();
+    } catch {
+      return undefined;
+    }
+  }
   if (typeof value === 'string') {
     const parsed = new Date(value).getTime();
     if (Number.isFinite(parsed)) return new Date(parsed).toISOString();
@@ -254,19 +262,61 @@ function mapFirestoreTicket(
   const createdAt =
     parseTimestampToIso(data.createdAt) ??
     parseTimestampToIso(data.createdAtIso) ??
+    parseTimestampToIso(data.created_at) ??
+    parseTimestampToIso(data.timestamp) ??
     new Date().toISOString();
   const drawAt = parseTimestampToIso(data.drawAt);
   const cutoffAt = parseTimestampToIso(data.cutoffAt);
 
-  const normalizedStatus = normalizeTicketStatusValue(data.status);
+  const rawDate = data.date ?? data.drawDate ?? data.draw_date;
   const normalizedDate =
-    normalizeDrawDate(data.date ?? data.drawDate, drawAt ?? createdAt) ||
+    normalizeDrawDate(rawDate, drawAt ?? createdAt) ||
     getTodayLocalDate();
+
+  const rawDraw =
+    data.drawTime ??
+    data.draw ??
+    data.drawSlot ??
+    data.draw_time ??
+    data.draw_slot;
   const normalizedDrawTime = normalizeDrawTime(
-    data.drawTime ?? data.drawSlot,
+    rawDraw,
     drawAt,
   );
   const topChosen = normalizeChosenNumber(data.chosenNumber, data.betType);
+
+  const rawAgentId =
+    typeof data.agentId === 'string'
+      ? data.agentId
+      : typeof data.userId === 'string'
+        ? data.userId
+        : '';
+  const rawUsername =
+    typeof data.username === 'string'
+      ? data.username
+      : typeof data.agentUsername === 'string'
+        ? data.agentUsername
+        : '';
+  const rawAgentCode =
+    typeof data.agentCode === 'string' && data.agentCode
+      ? data.agentCode
+      : rawUsername
+        ? rawUsername.toUpperCase()
+        : rawAgentId
+          ? rawAgentId.toUpperCase()
+          : '';
+  const rawAgentName =
+    typeof data.agentName === 'string' && data.agentName
+      ? data.agentName
+      : typeof data.fullName === 'string' && data.fullName
+        ? data.fullName
+        : typeof data.name === 'string' && data.name
+          ? data.name
+          : typeof data.agent === 'string' && data.agent
+            ? data.agent
+            : rawAgentCode;
+
+  const normalizedStatus = normalizeTicketStatusValue(data.status);
 
   const rawTicket = {
     ...(data as Partial<Ticket>),
@@ -278,13 +328,20 @@ function mapFirestoreTicket(
     amount: Number(data.totalAmount ?? data.amount) || 0,
     totalAmount: Number(data.totalAmount ?? data.amount) || 0,
     date: normalizedDate,
-    ...(normalizedDrawTime ? { drawTime: normalizedDrawTime } : {}),
+    drawDate: normalizedDate,
+    ...(normalizedDrawTime ? { drawTime: normalizedDrawTime, draw: normalizedDrawTime } : {}),
     createdAt,
+    createdAtIso:
+      typeof data.createdAtIso === 'string' ? data.createdAtIso : createdAt,
     ...(drawAt ? { drawAt } : {}),
     ...(cutoffAt ? { cutoffAt } : {}),
     status: normalizedStatus,
     prizeWon: Number(data.prizeWon) || 0,
     paid: Boolean(data.paid),
+    agentId: rawAgentId || rawAgentCode,
+    username: rawUsername || rawAgentCode.toLowerCase(),
+    agentCode: rawAgentCode,
+    agentName: rawAgentName,
     printCount:
       typeof data.printCount === 'number' && Number.isFinite(data.printCount)
         ? Math.max(0, Math.floor(data.printCount))
@@ -837,10 +894,7 @@ export default function App() {
       return;
     }
 
-    const ticketsQuery = query(
-      collection(db, 'tickets'),
-      orderBy('createdAt', 'desc'),
-    );
+    const ticketsQuery = query(collection(db, 'tickets'));
     const unsubscribe = onSnapshot(
       ticketsQuery,
       (snapshot) => {
@@ -850,6 +904,7 @@ export default function App() {
             snap.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>,
           ),
         );
+        nextTickets.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
         setTickets(nextTickets);
       },
       (err) => {
@@ -1375,8 +1430,14 @@ export default function App() {
       prizeWon: 0,
     }));
 
-    const currentAgentCode = agentProfile?.agentCode ?? '';
-    const currentAgentName = agentProfile?.fullName ?? '';
+    const currentAgentCode =
+      agentProfile?.agentCode ?? activeSession?.username?.toUpperCase() ?? '';
+    const currentAgentName =
+      agentProfile?.fullName ?? activeSession?.name ?? currentAgentCode;
+    const currentAgentId =
+      activeSession?.userId ?? agentProfile?.id ?? currentAgentCode;
+    const currentUsername =
+      activeSession?.username ?? currentAgentCode.toLowerCase();
     const createdAt = new Date(currentNow).toISOString();
     const drawAtIso = new Date(cutoff.drawAtMs).toISOString();
     const cutoffAtIso = new Date(cutoff.cutoffAtMs).toISOString();
@@ -1389,14 +1450,19 @@ export default function App() {
       totalAmount: totalNewAmount,
       bets: ticketBets,
       date: today,
+      drawDate: today,
+      draw: input.drawTime,
       drawTime: input.drawTime,
       drawAt: drawAtIso,
       cutoffAt: cutoffAtIso,
       createdAt,
-      status: 'Active',
+      createdAtIso: createdAt,
+      status: 'Pending',
       prizeWon: 0,
       paid: false,
       printCount: 0,
+      agentId: currentAgentId,
+      username: currentUsername,
       agentCode: currentAgentCode,
       agentName: currentAgentName,
     };
@@ -1405,7 +1471,7 @@ export default function App() {
       setTickets((prev) => [newTicket, ...prev]);
     }
 
-    const addDocPromise = addDoc(collection(db, 'tickets'), {
+    const firestoreTicketData = {
       id: newTicket.id,
       buyerName: newTicket.buyerName,
       buyerPhone: newTicket.buyerPhone,
@@ -1414,18 +1480,28 @@ export default function App() {
       totalAmount: totalNewAmount,
       bets: newTicket.bets.map(cleanBetForFirestore),
       date: newTicket.date,
+      drawDate: newTicket.date,
+      draw: newTicket.drawTime,
       drawTime: newTicket.drawTime,
+      drawSlot: newTicket.drawTime,
       drawAt: Timestamp.fromMillis(cutoff.drawAtMs),
       cutoffAt: Timestamp.fromMillis(cutoff.cutoffAtMs),
       createdAt: serverTimestamp(),
       createdAtIso: createdAt,
-      status: 'Active',
+      status: 'Pending',
       prizeWon: newTicket.prizeWon,
       paid: newTicket.paid,
       printCount: 0,
+      agentId: currentAgentId,
+      username: currentUsername,
       agentCode: currentAgentCode,
       agentName: currentAgentName,
-    })
+    };
+
+    const addDocPromise = addDoc(
+      collection(db, 'tickets'),
+      firestoreTicketData,
+    )
       .then((docRef) => {
         saveTicketDocId(docRef.id);
         setTickets((prev) =>
@@ -1439,6 +1515,9 @@ export default function App() {
       })
       .catch((err) => {
         console.error('Failed to save ticket to Firestore:', err);
+        setLoginStatusBanner(
+          `Warning: Ticket ${newTicket.id} failed to sync to cloud: ${err instanceof Error ? err.message : String(err)}`,
+        );
         return null;
       });
 
@@ -1925,7 +2004,14 @@ export default function App() {
       prizeWon: upd.prizeWon,
       winType: hasExactWin ? 'WINNER-EXACT' : hasLast2Win ? 'WINNER-LAST2' : null,
       date: normalizeDrawDate(upd.date, upd.drawAt ?? upd.createdAt),
-      ...(upd.drawTime ? { drawTime: normalizeDrawTime(upd.drawTime, upd.drawAt) ?? upd.drawTime } : {}),
+      drawDate: normalizeDrawDate(upd.date, upd.drawAt ?? upd.createdAt),
+      ...(upd.drawTime
+        ? {
+            drawTime: normalizeDrawTime(upd.drawTime, upd.drawAt) ?? upd.drawTime,
+            draw: normalizeDrawTime(upd.drawTime, upd.drawAt) ?? upd.drawTime,
+            drawSlot: normalizeDrawTime(upd.drawTime, upd.drawAt) ?? upd.drawTime,
+          }
+        : {}),
       checkedAt: new Date().toISOString(),
     };
   }
@@ -4013,6 +4099,9 @@ export default function App() {
     ? tickets
     : tickets.filter((t) => {
         if (!activeSession) return false;
+        if (t.agentId && t.agentId === activeSession.userId) return true;
+        if (t.username && normalizeUsername(t.username) === activeSession.username)
+          return true;
         const ticketCode = normalizeUsername(t.agentCode ?? '');
         if (ticketCode && ticketCode === activeSession.username) return true;
         return getAgentKey(t.agentCode, t.agentName) === activeAgentKey;

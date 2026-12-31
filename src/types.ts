@@ -56,10 +56,13 @@ export interface Ticket {
   totalAmount?: number; // Firestore totalAmount = sum of non-voided bets
   bets: TicketBet[];
   date: string; // YYYY-MM-DD local date
+  drawDate?: string;
+  draw?: DrawTime;
   drawTime?: DrawTime; // '2PM' | '5PM' | '9PM'
   drawAt?: string; // ISO string converted from Firestore Timestamp
   cutoffAt?: string; // ISO string converted from Firestore Timestamp (drawAt - 30 min)
   createdAt: string; // ISO string
+  createdAtIso?: string;
   status: TicketStatus; // Rolled-up status
   prizeWon: number; // Total prize won across all winning bets
   paid: boolean;
@@ -68,6 +71,8 @@ export interface Ticket {
   voidedBy?: VoidActor;
   printCount?: number; // 1 = original printed, 2 = 1 duplicate printed (max allowed)
   lastPrintedAt?: string;
+  agentId?: string;
+  username?: string;
   agentCode?: string;
   agentName?: string;
 }
