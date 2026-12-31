@@ -1318,9 +1318,12 @@ export default function App() {
     const today = getTodayLocalDate();
     const currentNow = Date.now();
 
-    // Enforce 30-minute draw cutoff
+    // Enforce 30-minute draw cutoff (exempt agent username "test" for testing purposes)
+    const isTestAccount =
+      normalizeUsername(activeSession?.username ?? '') === 'test' ||
+      normalizeUsername(agentProfile?.agentCode ?? '') === 'test';
     const cutoff = getDrawCutoffInfo(today, input.drawTime, currentNow);
-    if (cutoff.isClosed) {
+    if (cutoff.isClosed && !isTestAccount) {
       return {
         ok: false,
         error: `Cut-off reached: ticket sales for ${input.drawTime} closed at ${cutoff.cutoffLabel} (30 minutes before draw).`,
@@ -4314,6 +4317,10 @@ export default function App() {
             limits={limits}
             prizeRates={prizeRates}
             nowMs={nowMs}
+            isCutoffExempt={
+              normalizeUsername(activeSession?.username ?? '') === 'test' ||
+              normalizeUsername(agentProfile?.agentCode ?? '') === 'test'
+            }
             onBuyTicket={handleBuyTicket}
             onVoidTicket={(ticketId) => handleVoidTicket(ticketId, 'Agent')}
             onPrintTicket={handlePrintTicket}

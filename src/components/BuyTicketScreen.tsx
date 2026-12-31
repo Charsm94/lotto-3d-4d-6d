@@ -51,6 +51,7 @@ interface BuyTicketScreenProps {
   limits: LimitSettings;
   prizeRates: PrizeRates;
   nowMs: number;
+  isCutoffExempt?: boolean;
   onBuyTicket: (input: {
     buyerName: string;
     buyerPhone: string;
@@ -107,6 +108,7 @@ export function BuyTicketScreen({
   limits,
   prizeRates,
   nowMs,
+  isCutoffExempt = false,
   onBuyTicket,
   onVoidTicket,
   onPrintTicket,
@@ -291,7 +293,7 @@ export function BuyTicketScreen({
     setError('');
     setConfirmVoidSaved(false);
 
-    if (cutoffInfo.isClosed) {
+    if (cutoffInfo.isClosed && !isCutoffExempt) {
       setError(
         `Cut-off reached: ticket sales for ${drawTime} closed at ${cutoffInfo.cutoffLabel} (30 minutes before draw).`,
       );
@@ -623,10 +625,19 @@ export function BuyTicketScreen({
               </div>
 
               {cutoffInfo.isClosed ? (
-                <div className="mt-2 flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs font-semibold text-red-800">
+                <div
+                  className={`mt-2 flex items-start gap-2 rounded-lg border px-3 py-2 text-xs font-semibold ${
+                    isCutoffExempt
+                      ? 'border-amber-200 bg-amber-50 text-amber-900'
+                      : 'border-red-200 bg-red-50 text-red-800'
+                  }`}
+                >
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>
-                    Cut-off reached for {drawTime} (closed at {cutoffInfo.cutoffLabel}, 30 min before draw). Tickets cannot be created for this draw.
+                    Cut-off reached for {drawTime} (closed at {cutoffInfo.cutoffLabel}, 30 min before draw).
+                    {isCutoffExempt
+                      ? ' Test account: ticket creation allowed for testing.'
+                      : ' Tickets cannot be created for this draw.'}
                   </span>
                 </div>
               ) : (
@@ -884,7 +895,7 @@ export function BuyTicketScreen({
               <button
                 type="button"
                 onClick={handleAddBet}
-                disabled={cutoffInfo.isClosed}
+                disabled={cutoffInfo.isClosed && !isCutoffExempt}
                 className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl border border-dashed border-blue-400 bg-blue-50/50 px-4 text-sm font-semibold text-blue-800 transition-colors hover:border-blue-600 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50 active:scale-[0.99]"
               >
                 <Plus className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -905,14 +916,14 @@ export function BuyTicketScreen({
 
             <button
               type="submit"
-              disabled={cutoffInfo.isClosed || printerProps.isBusy}
+              disabled={(cutoffInfo.isClosed && !isCutoffExempt) || printerProps.isBusy}
               className="mt-2 flex min-h-[54px] w-full items-center justify-center rounded-xl bg-blue-700 px-6 text-base font-semibold text-white transition-colors hover:bg-blue-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-slate-400 active:scale-[0.99]"
             >
-              {cutoffInfo.isClosed
+              {cutoffInfo.isClosed && !isCutoffExempt
                 ? `Cut-off Closed (${drawTime})`
                 : betRows.length > 1
-                  ? `SAVE + PRINT (${betRows.length} bets)`
-                  : 'SAVE + PRINT'}
+                  ? `SAVE + PRINT (${betRows.length} bets)${cutoffInfo.isClosed ? ' [TEST]' : ''}`
+                  : `SAVE + PRINT${cutoffInfo.isClosed ? ' [TEST]' : ''}`}
             </button>
           </form>
         </div>
