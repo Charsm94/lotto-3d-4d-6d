@@ -19,6 +19,7 @@ import {
 
 interface HistoryCheckerScreenProps {
   draws: DrawResult[];
+  isAdmin?: boolean;
 }
 
 const GAME_OPTIONS: DrawGame[] = ['3D', '4D', '6D'];
@@ -29,7 +30,7 @@ const PLACEHOLDER_BY_GAME: Record<DrawGame, string> = {
   '6D': '130838',
 };
 
-export function HistoryCheckerScreen({ draws }: HistoryCheckerScreenProps) {
+export function HistoryCheckerScreen({ draws, isAdmin = false }: HistoryCheckerScreenProps) {
   const [selectedGame, setSelectedGame] = useState<DrawGame>('6D');
   const [numberInput, setNumberInput] = useState('');
   const [error, setError] = useState('');
@@ -129,13 +130,15 @@ export function HistoryCheckerScreen({ draws }: HistoryCheckerScreenProps) {
           History Checker
         </h1>
         <p className="mt-1 text-sm text-slate-600">
-          Check if a number has won before in saved draw results and view digit frequency stats.
+          {isAdmin
+            ? 'Check if a number has won before in saved draw results and view digit frequency stats.'
+            : 'Check if a number has won before in saved draw results.'}
         </p>
       </div>
 
       <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
         {/* Left Column: Checker Form & Results */}
-        <div className="space-y-6 lg:col-span-6">
+        <div className={`space-y-6 ${isAdmin ? 'lg:col-span-6' : 'lg:col-span-12'}`}>
           <section className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6">
             <form onSubmit={handleSubmit} noValidate className="space-y-5">
               <div>
@@ -369,8 +372,9 @@ export function HistoryCheckerScreen({ draws }: HistoryCheckerScreenProps) {
           )}
         </div>
 
-        {/* Right Column: Digit Statistics + Bar Chart */}
-        <div className="space-y-6 lg:col-span-6">
+        {/* Right Column: Digit Statistics + Bar Chart (Admin only) */}
+        {isAdmin && (
+          <div className="space-y-6 lg:col-span-6">
           <section className="rounded-2xl border border-slate-200 bg-white p-5 sm:p-6">
             <div className="flex items-baseline justify-between gap-2">
               <h2 className="text-lg font-bold text-slate-900">
@@ -557,7 +561,8 @@ export function HistoryCheckerScreen({ draws }: HistoryCheckerScreenProps) {
               </div>
             )}
           </section>
-        </div>
+          </div>
+        )}
       </div>
 
       {/* Saved Draw Results List for Selected Game */}

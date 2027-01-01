@@ -43,6 +43,9 @@ import type {
   AppUserStatus,
   AuditAction,
   AuditLogEntry,
+  BetLimitGameKey,
+  ClosedNumberGame,
+  ClosedNumberRecord,
   DailySalesRecord,
   DayCloseRecord,
   DrawGame,
@@ -65,16 +68,19 @@ import {
   INACTIVITY_LOGOUT_MS,
   LOCKOUT_DURATION_MS,
   MAX_WRONG_PIN_ATTEMPTS,
+  buildBetTotalsBySlot,
   calculateRemainingAmount,
   clearActiveUserSession,
   clearAgentProfile,
   clearAllAdminSessions,
   computeAgentTrackerRows,
+  computePerUserDailyList,
   createAuditEntry,
   createSeedAdminUser,
   deriveTicketStatus,
   diagnoseSlotNoMatch,
   evaluateTicketsForDrawResult,
+  findClosedNumberMatch,
   findTicketByKey,
   formatDurationShort,
   formatMoney,
@@ -85,11 +91,16 @@ import {
   getAgentPreviousBalance,
   getBetType,
   getDrawCutoffInfo,
+  getGameBetLimitKey,
+  getMaxBetForGame,
+  getNumberBetSlotKey,
+  getNumberLimitStatus,
   getNumberScheduleError,
   getOrCreateDeviceId,
   getPhilippineParts,
   getRequiredDigitsForGame,
   getScheduledGames,
+  getTicketAdminVoidRemainingMs,
   getTicketBets,
   getTicketKey,
   getTodayLocalDate,
@@ -98,6 +109,7 @@ import {
   isAdminOnlyTab,
   isLast2GoverningDraw,
   isAgentOpeningVerified,
+  isTicketAdminVoidAllowed,
   isUncheckedTicketStatus,
   normalizeChosenNumber,
   normalizeDrawDate,
@@ -115,6 +127,8 @@ import {
   loadAgents,
   loadAppUsers,
   loadAuditLogs,
+  loadClosedDates,
+  loadClosedNumbers,
   loadDailySales,
   loadDayCloses,
   loadDraws,
@@ -140,6 +154,8 @@ import {
   saveAgents,
   saveAppUsers,
   saveAuditLogs,
+  saveClosedDates,
+  saveClosedNumbers,
   saveDailySales,
   saveDayCloses,
   saveDraws,
@@ -172,7 +188,7 @@ import {
 } from './googleSheets';
 import { BuyTicketScreen } from './components/BuyTicketScreen';
 import { TicketsScreen } from './components/TicketsScreen';
-import { AdminScreen } from './components/AdminScreen';
+import { AdminDashboard } from './components/AdminDashboard';
 import { PayoutsScreen } from './components/PayoutsScreen';
 import { TicketReceiptPrint } from './components/TicketReceiptPrint';
 import { HistoryCheckerScreen } from './components/HistoryCheckerScreen';
@@ -180,7 +196,6 @@ import { HomeHubScreen } from './components/HomeHubScreen';
 import { CheckQuickScreen } from './components/CheckQuickScreen';
 import { CalculatorScreen } from './components/CalculatorScreen';
 import { DailySalesScreen } from './components/DailySalesScreen';
-import { SalesAdminScreen } from './components/SalesAdminScreen';
 import { AgentLoginModal } from './components/AgentLoginModal';
 import {
   BLUETOOTH_FAIL_MSG,
@@ -205,7 +220,7 @@ const NAV_ITEMS: {
   { id: 'check', label: 'Check', icon: SearchCheck },
   { id: 'calculator', label: 'Calculator', mobileLabel: 'Calc', icon: Calculator },
   { id: 'daily-sales', label: 'Daily Sales', mobileLabel: 'Sales', icon: FileSpreadsheet },
-  { id: 'sales-admin', label: 'Admin', icon: ShieldCheck },
+  { id: 'admin', label: 'Admin', icon: ShieldCheck },
 ];
 
 function cleanBetForFirestore(bet: TicketBet): Record<string, unknown> {
@@ -405,6 +420,9 @@ export default function App() {
   );
   const [draws, setDraws] = useState<DrawResult[]>(() => loadDraws());
   const [limits, setLimits] = useState<LimitSettings>(() => loadLimits());
+  const [allUsersTodayBetTotals, setAllUsersTodayBetTotals] = useState<Map<string, number>>(
+    () => new Map(),
+  );
   const [prizeRates, setPrizeRates] = useState<PrizeRates>(() =>
     loadPrizeRates(),
   );
@@ -442,6 +460,12 @@ export default function App() {
   );
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(() =>
     loadAuditLogs(),
+  );
+  const [closedNumbers, setClosedNumbers] = useState<ClosedNumberRecord[]>(() =>
+    loadClosedNumbers(),
+  );
+  const [closedDates, setClosedDates] = useState<string[]>(() =>
+    loadClosedDates(),
   );
   const [loginStatusBanner, setLoginStatusBanner] = useState('');
   const [accessDeniedBanner, setAccessDeniedBanner] = useState('');
@@ -497,25 +521,21 @@ export default function App() {
     return () => window.clearInterval(id);
   }, []);
 
-  // Always clear legacy/persisted Admin unlock flags and Test Mode flags on app mount
-  // so Admin PIN must be entered again after any fresh load or reload.
+  // Restore Admin session straight into unified Admin Dashboard on reload
   useEffect(() => {
-    clearAllAdminSessions();
-    if (!loadActiveUserSession()) {
+    const current = loadActiveUserSession();
+    if (!current) {
       window.history.replaceState({ tab: 'home' }, '', '#login');
-    } else if (window.location.hash === '#sales-admin' || window.location.hash === '#admin') {
-      const current = loadActiveUserSession();
-      const check = resolveAuthorizedTab(
-        window.location.hash.slice(1) as TabId,
-        current,
-        'home',
-      );
-      if (check.denied) {
-        window.history.replaceState({ tab: 'home' }, '', '#home');
-        setAccessDeniedBanner('Access Denied: Admin access is restricted to Admin accounts.');
-      } else {
-        window.history.replaceState({ tab: 'home' }, '', '#home');
-      }
+      return;
+    }
+    if (current.role === 'Admin') {
+      setActiveTab('admin');
+      window.history.replaceState({ tab: 'admin' }, '', '#admin');
+      return;
+    }
+    if (window.location.hash === '#sales-admin' || window.location.hash === '#admin') {
+      window.history.replaceState({ tab: 'home' }, '', '#home');
+      setAccessDeniedBanner('Access Denied: Admin access is restricted to Admin accounts.');
     }
   }, []);
 
@@ -738,37 +758,7 @@ export default function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [nowMs, activeSession?.lastActivityMs]);
 
-  // Enforce 5-minute Admin page inactivity auto-lock (requires re-entering Admin PIN)
-  useEffect(() => {
-    if (!salesAdminUnlock) return;
-    if (
-      !activeSession ||
-      activeSession.role !== 'Admin' ||
-      salesAdminUnlock.userId !== activeSession.userId ||
-      normalizeUsername(salesAdminUnlock.username) !==
-        normalizeUsername(activeSession.username)
-    ) {
-      clearAdminSessionState({ signOutFirebase: true, lockMessage: '' });
-      return;
-    }
-    if (nowMs - salesAdminUnlock.lastActivityMs >= ADMIN_AUTO_LOCK_MS) {
-      const lockedUser = activeSession;
-      clearAdminSessionState({
-        signOutFirebase: true,
-        lockMessage:
-          'Admin Access locked automatically after 5 minutes of inactivity. Enter Admin PIN again.',
-      });
-      appendAudit(
-        'ADMIN_LOCK',
-        'Admin Access auto-locked after 5 minutes of inactivity.',
-        {
-          username: lockedUser.username,
-          role: lockedUser.role,
-        },
-      );
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [nowMs, salesAdminUnlock, activeSession?.userId, activeSession?.role, activeSession?.username]);
+  // Single login flow: no second Admin PIN auto-lock timer.
 
   // Re-check role on browser Back/Forward navigation so Agents can never reach cached Admin views
   useEffect(() => {
@@ -957,17 +947,93 @@ export default function App() {
     };
   }, [adminAuthChecking, adminUnlocked, activeSession?.userId]);
 
-  // Real-time cross-tab sync for draws, prize rates, and audit logs (no refresh needed)
+  // Real-time aggregate bet totals across ALL users for today (numeric totals only;
+  // other agents' tickets and buyer info are never exposed to agent views).
+  useEffect(() => {
+    const todayStr = getTodayLocalDate(nowMs);
+    const ticketsQuery = query(collection(db, 'tickets'));
+    const unsubscribe = onSnapshot(
+      ticketsQuery,
+      (snapshot) => {
+        const mapped = snapshot.docs.map((snap) =>
+          mapFirestoreTicket(
+            snap.id,
+            snap.data({ serverTimestamps: 'estimate' }) as Record<string, unknown>,
+          ),
+        );
+        setAllUsersTodayBetTotals(buildBetTotalsBySlot(mapped, todayStr));
+      },
+      () => {
+        // Silent fallback to local tickets if offline
+      },
+    );
+    return unsubscribe;
+    // Re-subscribe when the Philippine calendar date rolls over
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [getTodayLocalDate(nowMs)]);
+
+  // Best-effort Firestore sync for Admin bet limits (falls back silently to localStorage).
+  useEffect(() => {
+    const limitsRef = doc(db, 'settings', 'bet_limits');
+    const unsubscribe = onSnapshot(
+      limitsRef,
+      (snap) => {
+        if (!snap.exists()) return;
+        const data = snap.data() as Partial<LimitSettings>;
+        const rawPerGame = data.perGameMaxBet;
+        if (!rawPerGame) return;
+        const current = loadLimits();
+        const pick = (k: BetLimitGameKey): number => {
+          const v = Number(rawPerGame[k]);
+          return Number.isFinite(v) && v > 0 ? v : getMaxBetForGame(current, k);
+        };
+        const merged: LimitSettings = {
+          maxBetPerNumber:
+            typeof data.maxBetPerNumber === 'number' && data.maxBetPerNumber > 0
+              ? data.maxBetPerNumber
+              : current.maxBetPerNumber,
+          dailyLimit:
+            typeof data.dailyLimit === 'number' && data.dailyLimit > 0
+              ? data.dailyLimit
+              : current.dailyLimit,
+          perGameMaxBet: {
+            '3D': pick('3D'),
+            '4D': pick('4D'),
+            '6D': pick('6D'),
+            last2: pick('last2'),
+          },
+        };
+        setLimits(merged);
+        saveLimits(merged);
+      },
+      () => {
+        // Silently keep localStorage limits if rules restrict unauthenticated reads
+      },
+    );
+    return unsubscribe;
+  }, []);
+
+  // Real-time cross-tab sync for draws, prize rates, limits, closed numbers, closed dates, and history
   useEffect(() => {
     const syncFromStorage = () => {
       setDraws(loadDraws());
       setPrizeRates(loadPrizeRates());
+      setLimits(loadLimits());
+      setClosedNumbers(loadClosedNumbers());
+      setClosedDates(loadClosedDates());
+      setAgentDailyHistory(loadAgentDailyHistory());
+      setAdminTransfers(loadAdminTransfers());
       setAuditLogs(loadAuditLogs());
     };
     const handleStorage = (event: StorageEvent) => {
       if (
         event.key === 'lottery_draws_v1' ||
         event.key === 'lottery_prize_rates_v3' ||
+        event.key === 'lottery_limits_v1' ||
+        event.key === 'lottery_closed_numbers_v1' ||
+        event.key === 'lottery_closed_dates_v1' ||
+        event.key === 'lottery_agent_daily_history_v1' ||
+        event.key === 'lottery_admin_transfers_v1' ||
         event.key === 'lottery_audit_logs_v1'
       ) {
         syncFromStorage();
@@ -1218,8 +1284,7 @@ export default function App() {
     setAdminUser(user);
     setAdminAuthError('');
 
-    // If signing in directly from the login page, create an Admin session
-    // and route to the Admin PIN second-lock gate (`sales-admin`).
+    // Route directly to unified Admin Dashboard — NO second Admin PIN required!
     if (!activeSession) {
       const matchedAdmin = appUsers.find(
         (u) => u.role === 'Admin' && u.status === 'Active',
@@ -1235,9 +1300,6 @@ export default function App() {
         loggedInAt: nowIso,
         lastActivityMs: now,
       };
-      // Keep Admin PIN as a mandatory second lock after Firebase Admin login.
-      setSalesAdminUnlock(null);
-      clearAllAdminSessions();
       setAdminLockMessage('');
       setActiveSession(session);
       saveActiveUserSession(session);
@@ -1255,20 +1317,11 @@ export default function App() {
 
       setAccessDeniedBanner('');
       setLoginStatusBanner('');
-      setActiveTab('sales-admin');
-      window.history.replaceState({ tab: 'sales-admin' }, '', '#sales-admin');
-
-      appendAudit(
-        'LOGIN',
-        `Firebase Admin connected (${user.email || user.uid}). Admin PIN required.`,
-        { username: session.username, role: 'Admin' },
-      );
-    } else {
-      appendAudit(
-        'LOGIN',
-        `Firebase Admin connected (${user.email || user.uid}).`,
-        { username: activeSession.username, role: activeSession.role },
-      );
+      setActiveTab('admin');
+      window.history.replaceState({ tab: 'admin' }, '', '#admin');
+    } else if (activeSession.role === 'Admin') {
+      setActiveTab('admin');
+      window.history.replaceState({ tab: 'admin' }, '', '#admin');
     }
   }
 
@@ -1318,7 +1371,15 @@ export default function App() {
     const today = getTodayLocalDate();
     const currentNow = Date.now();
 
-    // Enforce 30-minute draw cutoff (exempt agent username "test" for testing purposes)
+    // Block sales when the date is closed by Admin
+    if (closedDates.includes(today)) {
+      return {
+        ok: false,
+        error: `Sales for ${today} are closed by Admin.`,
+      };
+    }
+
+    // Enforce 15-minute draw cutoff (exempt agent username "test" for testing purposes)
     const isTestAccount =
       normalizeUsername(activeSession?.username ?? '') === 'test' ||
       normalizeUsername(agentProfile?.agentCode ?? '') === 'test';
@@ -1326,7 +1387,7 @@ export default function App() {
     if (cutoff.isClosed && !isTestAccount) {
       return {
         ok: false,
-        error: `Cut-off reached: ticket sales for ${input.drawTime} closed at ${cutoff.cutoffLabel} (30 minutes before draw).`,
+        error: `Cut-off reached: ticket sales for ${input.drawTime} closed at ${cutoff.cutoffLabel} (15 minutes before draw).`,
       };
     }
 
@@ -1357,20 +1418,24 @@ export default function App() {
       (t) => t.date === today && t.status !== 'Voided',
     );
 
-    const existingByNumber = new Map<string, number>();
+    const localSlotTotals = buildBetTotalsBySlot(activeTodayTickets, today);
     let existingDailyTotal = 0;
     for (const t of activeTodayTickets) {
       for (const b of getTicketBets(t)) {
         if (b.status === 'Voided') continue;
-        existingByNumber.set(
-          b.chosenNumber,
-          (existingByNumber.get(b.chosenNumber) ?? 0) + b.amount,
-        );
         existingDailyTotal += b.amount;
       }
     }
+    const combinedSlotTotals = new Map<string, number>(allUsersTodayBetTotals);
+    for (const [k, v] of localSlotTotals.entries()) {
+      const globalVal = combinedSlotTotals.get(k) ?? 0;
+      if (v > globalVal) combinedSlotTotals.set(k, v);
+    }
 
-    const addedByNumber = new Map<string, number>();
+    const addedBySlot = new Map<
+      string,
+      { gameKey: BetLimitGameKey; amount: number }
+    >();
     let totalNewAmount = 0;
 
     for (let i = 0; i < input.bets.length; i += 1) {
@@ -1388,6 +1453,17 @@ export default function App() {
         return { ok: false, error: `${prefix}${schedErr}` };
       }
 
+      // Block closed hot numbers set by Admin
+      const closedMatch = findClosedNumberMatch(
+        closedNumbers,
+        bet.chosenNumber,
+        input.drawTime,
+        bet.betType,
+      );
+      if (closedMatch) {
+        return { ok: false, error: 'Number closed by Admin.' };
+      }
+
       if (!Number.isFinite(bet.amount) || bet.amount <= 0) {
         return {
           ok: false,
@@ -1395,21 +1471,25 @@ export default function App() {
         };
       }
 
-      addedByNumber.set(
-        bet.chosenNumber,
-        (addedByNumber.get(bet.chosenNumber) ?? 0) + bet.amount,
-      );
+      const gameKey = getGameBetLimitKey(bet.chosenNumber, bet.betType);
+      const slotKey = getNumberBetSlotKey(input.drawTime, gameKey, bet.chosenNumber);
+      const prev = addedBySlot.get(slotKey);
+      addedBySlot.set(slotKey, {
+        gameKey,
+        amount: (prev?.amount ?? 0) + bet.amount,
+      });
       totalNewAmount += bet.amount;
     }
 
-    // Enforce Max Bet Per Number
-    for (const [num, addedAmount] of addedByNumber.entries()) {
-      const already = existingByNumber.get(num) ?? 0;
-      if (already + addedAmount > limits.maxBetPerNumber) {
-        const remaining = Math.max(0, limits.maxBetPerNumber - already);
+    // Enforce Admin Bet Limit per number + game + date + draw (ALL users combined)
+    for (const [slotKey, entry] of addedBySlot.entries()) {
+      const already = combinedSlotTotals.get(slotKey) ?? 0;
+      const maxLimit = getMaxBetForGame(limits, entry.gameKey);
+      const status = getNumberLimitStatus(already, maxLimit);
+      if (status.state === 'full' || already + entry.amount > maxLimit) {
         return {
           ok: false,
-          error: `Max bet limit exceeded for number ${num}. Remaining allowed today: ${formatMoney(remaining)} (limit: ${formatMoney(limits.maxBetPerNumber)}).`,
+          error: `Limit reached. Remaining allowed bet for this number is only ₱${formatMoney(status.remaining)}`,
         };
       }
     }
@@ -1786,6 +1866,9 @@ export default function App() {
     if (!isFirebaseAdminConnected) {
       return { ok: false, error: FIREBASE_ADMIN_REQUIRED_ERROR };
     }
+    if (closedDates.includes(target.date)) {
+      return { ok: false, error: 'This date is closed and locked. Tickets cannot be voided.' };
+    }
     if (actor === 'Agent') {
       if (target.paid || (betTarget.status !== 'Pending' && betTarget.status !== 'Active')) {
         return { ok: false, error: 'Settled or paid lines cannot be voided by Agent.' };
@@ -1801,6 +1884,11 @@ export default function App() {
       }
     } else if (!adminUnlocked) {
       return { ok: false, error: FIREBASE_ADMIN_REQUIRED_ERROR };
+    } else if (getTicketAdminVoidRemainingMs(target, Date.now()) <= 0) {
+      return {
+        ok: false,
+        error: 'Void window expired. Tickets can only be voided within 30 minutes of submission.',
+      };
     }
 
     const voidedAt = new Date().toISOString();
@@ -1904,6 +1992,15 @@ export default function App() {
 
     if (!adminUnlocked) {
       return { ok: false, error: FIREBASE_ADMIN_REQUIRED_ERROR };
+    }
+    if (closedDates.includes(target.date)) {
+      return { ok: false, error: 'This date is closed and locked. Tickets cannot be voided.' };
+    }
+    if (getTicketAdminVoidRemainingMs(target, Date.now()) <= 0) {
+      return {
+        ok: false,
+        error: 'Void window expired. Tickets can only be voided within 30 minutes of submission.',
+      };
     }
 
     const voidedAt = new Date().toISOString();
@@ -2900,55 +2997,66 @@ export default function App() {
 
     // Archive per-agent summary to agentDailyHistory WITHOUT resetting remainingBalance
     // so unpaid/unremitted balances automatically carry forward to the next day opening.
-    const agentRows = computeAgentTrackerRows({
+    // Save strict per-user daily computation snapshot (never mixes users together; preserves Lea!)
+    const perUserRows = computePerUserDailyList({
       dateStr: targetDate,
-      drawFilter: 'ALL',
+      appUsers,
       tickets,
-      agents,
-      remittances: agentRemittances,
-      adminTransfers,
       dailyHistory: agentDailyHistory,
-      verifications: openingVerifications,
+      adminTransfers,
     });
 
     const nextHistory = [...agentDailyHistory];
-    for (const row of agentRows) {
+    for (const u of perUserRows) {
       const hasActivity =
-        row.totalToday.grossSales > 0 ||
-        row.remitted > 0 ||
-        row.adminTransferred > 0 ||
-        row.previousBalance !== 0 ||
-        row.remainingBalance !== 0 ||
-        row.payoutsPaid > 0 ||
-        row.unpaidPayouts > 0;
+        u.grossSales > 0 ||
+        u.previousCarryover > 0 ||
+        u.totalPayout > 0 ||
+        u.adminAddedAmount > 0 ||
+        u.carryoverToNextDay > 0;
       if (!hasActivity) continue;
 
+      const agentCode = u.username.toUpperCase();
+      const agentKey = getAgentKey(agentCode, u.displayName);
       const entry: AgentDailyHistoryRecord = {
         id: generateUniqueId('ADH'),
         date: targetDate,
-        agentKey: row.agentKey,
-        agentCode: row.agentCode,
-        agentName: row.agentName,
-        grossSales: row.totalToday.grossSales,
-        commission: row.totalToday.commission,
-        netRemit: row.totalToday.netRemit,
-        payoutsPaid: row.payoutsPaid,
-        unpaidPayouts: row.unpaidPayouts,
-        previousBalance: row.previousBalance,
-        balanceAfterPayout: row.balanceAfterPayout,
-        adminTransferred: row.adminTransferred,
-        agentToRemit: row.agentToRemit,
-        adminToTransferPending: row.adminToTransferPending,
-        remitted: row.remitted,
-        remainingBalance: row.remainingBalance,
-        openingVerified: row.openingVerified,
-        ticketCount: row.totalToday.ticketCount,
-        byDraw: row.byDraw,
+        agentKey,
+        agentCode,
+        agentName: u.displayName,
+        grossSales: u.grossSales,
+        commission: u.commission,
+        netRemit: u.netSales,
+        payoutsPaid: u.totalPayout,
+        unpaidPayouts: 0,
+        previousBalance: u.previousCarryover,
+        balanceAfterPayout: roundMoney(u.totalPool - u.totalPayout),
+        adminTransferred: u.adminAddedAmount,
+        agentToRemit: u.carryoverToNextDay,
+        adminToTransferPending: u.shortfall,
+        remitted: 0,
+        remainingBalance: u.carryoverToNextDay,
+        openingVerified: true,
+        ticketCount: u.ticketCount,
+        byDraw: {
+          '2PM': { grossSales: 0, commission: 0, netRemit: 0, ticketCount: 0 },
+          '5PM': { grossSales: 0, commission: 0, netRemit: 0, ticketCount: 0 },
+          '9PM': { grossSales: 0, commission: 0, netRemit: 0, ticketCount: 0 },
+        },
         closedAt,
         isAutoClosed,
+        previousCarryover: u.previousCarryover,
+        totalPool: u.totalPool,
+        totalPayout: u.totalPayout,
+        adminAddedAmount: u.adminAddedAmount,
+        shortfall: u.shortfall,
+        carryoverToNextDay: u.carryoverToNextDay,
       };
       const existingIdx = nextHistory.findIndex(
-        (h) => h.date === targetDate && h.agentKey === row.agentKey,
+        (h) =>
+          h.date === targetDate &&
+          (normalizeUsername(h.agentCode ?? '') === u.username ||
+            normalizeUsername(h.agentName ?? '') === normalizeUsername(u.displayName)),
       );
       if (existingIdx >= 0) {
         nextHistory[existingIdx] = entry;
@@ -2964,14 +3072,106 @@ export default function App() {
     setDayCloses(nextCloses);
     saveDayCloses(nextCloses);
 
-    setLastAutoCloseDate(targetDate);
-    saveLastAutoCloseDate(targetDate);
+    if (targetDate >= lastAutoCloseDate) {
+      setLastAutoCloseDate(targetDate);
+      saveLastAutoCloseDate(targetDate);
+    }
 
+    notifyCrossTabSync();
     return record;
   }
 
+  function handleCloseSpecificDate(dateStr: string): DayCloseRecord {
+    const rec = archiveDayToHistory(dateStr, false);
+    if (!closedDates.includes(dateStr)) {
+      const next = [dateStr, ...closedDates].sort((a, b) => b.localeCompare(a));
+      setClosedDates(next);
+      saveClosedDates(next);
+    }
+    notifyCrossTabSync();
+    return rec;
+  }
+
+  function handleReopenDate(dateStr: string): void {
+    const next = closedDates.filter((d) => d !== dateStr);
+    setClosedDates(next);
+    saveClosedDates(next);
+    notifyCrossTabSync();
+  }
+
+  function handleCloseNumber(input: {
+    game: ClosedNumberGame;
+    number: string;
+    drawTime: 'ALL' | DrawTime;
+  }): { ok: true; record: ClosedNumberRecord } | { ok: false; error: string } {
+    const cleanNum = input.number.replace(/\D/g, '');
+    const reqLen = input.game === 'Last 2' ? 2 : getRequiredDigitsForGame(input.game as DrawGame);
+    if (cleanNum.length !== reqLen) {
+      return { ok: false, error: `${input.game} number must be exactly ${reqLen} digits.` };
+    }
+    const exists = closedNumbers.some(
+      (r) => r.game === input.game && r.number === cleanNum && r.drawTime === input.drawTime,
+    );
+    if (exists) {
+      return { ok: false, error: `${input.game} ${cleanNum} is already closed for that draw.` };
+    }
+    const record: ClosedNumberRecord = {
+      id: generateUniqueId('CLN'),
+      game: input.game,
+      number: cleanNum,
+      drawTime: input.drawTime,
+      closedAt: new Date().toISOString(),
+    };
+    const next = [record, ...closedNumbers];
+    setClosedNumbers(next);
+    saveClosedNumbers(next);
+    notifyCrossTabSync();
+    return { ok: true, record };
+  }
+
+  function handleReopenNumber(id: string): void {
+    const next = closedNumbers.filter((r) => r.id !== id);
+    setClosedNumbers(next);
+    saveClosedNumbers(next);
+    notifyCrossTabSync();
+  }
+
+  function handleRecordAdminAddedAmount(input: {
+    userKey: string;
+    username: string;
+    displayName: string;
+    date: string;
+    drawTime: DrawTime;
+    amount: number;
+    note?: string;
+  }): { ok: true; record: AdminTransferRecord } | { ok: false; error: string } {
+    const amt = roundMoney(input.amount);
+    if (!Number.isFinite(amt) || amt <= 0) {
+      return { ok: false, error: 'Amount must be greater than 0.' };
+    }
+    const agentCode = input.username.toUpperCase();
+    const record: AdminTransferRecord = {
+      id: generateUniqueId('ADD'),
+      date: input.date || getTodayLocalDate(),
+      agentKey: getAgentKey(agentCode, input.displayName),
+      agentCode,
+      agentName: input.displayName,
+      amount: amt,
+      method: 'Cash',
+      transferredAt: new Date().toISOString(),
+      note: input.note ? `${input.drawTime} · ${input.note}` : `Draw ${input.drawTime}`,
+      recordedBy: activeSession?.username ?? (adminUser?.email || 'admin'),
+      createdAt: new Date().toISOString(),
+    };
+    const next = [record, ...adminTransfers];
+    setAdminTransfers(next);
+    saveAdminTransfers(next);
+    notifyCrossTabSync();
+    return { ok: true, record };
+  }
+
   function handleCloseDay(): DayCloseRecord {
-    return archiveDayToHistory(getTodayLocalDate(), false);
+    return handleCloseSpecificDate(getTodayLocalDate());
   }
 
   function handleVerifyOpening(agent: {
@@ -3133,8 +3333,36 @@ export default function App() {
     if (!Number.isFinite(next.dailyLimit) || next.dailyLimit <= 0) {
       return { ok: false, error: 'Daily Limit must be more than 0.' };
     }
+    if (next.perGameMaxBet) {
+      for (const k of ['3D', '4D', '6D', 'last2'] as BetLimitGameKey[]) {
+        const val = next.perGameMaxBet[k];
+        if (!Number.isFinite(val) || val <= 0) {
+          return {
+            ok: false,
+            error: `${k === 'last2' ? 'Last 2' : k} Max Bet Per Number must be more than 0.`,
+          };
+        }
+      }
+    }
     setLimits(next);
     saveLimits(next);
+    void setDoc(
+      doc(db, 'settings', 'bet_limits'),
+      {
+        maxBetPerNumber: next.maxBetPerNumber,
+        dailyLimit: next.dailyLimit,
+        perGameMaxBet: next.perGameMaxBet ?? {
+          '3D': next.maxBetPerNumber,
+          '4D': next.maxBetPerNumber,
+          '6D': next.maxBetPerNumber,
+          last2: next.maxBetPerNumber,
+        },
+        updatedAt: serverTimestamp(),
+      },
+      { merge: true },
+    ).catch(() => {
+      // Saved locally; ignore cloud sync error if rules restrict settings writes
+    });
     appendAudit(
       'TICKET_EDIT',
       `Updated limits: max ${formatMoney(next.maxBetPerNumber)}/number, daily ${formatMoney(next.dailyLimit)}.`,
@@ -4091,10 +4319,8 @@ export default function App() {
     }
   }
 
-  // Role-based filtering: Agent sees ONLY own tickets/sales; Admin sees all.
-  const visibleNavItems = isUserAdmin
-    ? NAV_ITEMS
-    : NAV_ITEMS.filter((item) => !isAdminOnlyTab(item.id));
+  // Never show an Admin button on top when already logged in as Admin (and hide from Agents too).
+  const visibleNavItems = NAV_ITEMS.filter((item) => !isAdminOnlyTab(item.id));
   const activeAgentKey = activeSession
     ? getAgentKey(activeSession.username.toUpperCase(), activeSession.name)
     : '';
@@ -4264,50 +4490,42 @@ export default function App() {
           />
         )}
 
-        {isUserAdmin && activeTab === 'sales-admin' && (
-          <SalesAdminScreen
-            key={`${activeSession.userId}-${salesAdminUnlocked ? 'open' : 'locked'}`}
-            unlocked={salesAdminUnlocked}
-            firebaseAdminConnected={isFirebaseAdminConnected}
-            firebaseAdminEmail={adminUser?.email ?? ''}
-            lockMessage={adminLockMessage}
-            onUnlock={handleUnlockSalesAdmin}
-            onLock={handleLockSalesAdmin}
-            dailySales={dailySales}
-            deductions={adminDeductions}
-            logins={agentLogins}
-            agents={agents}
-            sheetsConnected={Boolean(sheetsToken && spreadsheetId)}
-            sheetsUserEmail={googleUser?.email ?? ''}
-            isSyncingNewSheets={isSyncingNewSheets}
-            newSheetsMessage={newSheetsMessage}
-            newSheetsError={newSheetsError}
-            onConnectGoogleSheets={handleConnectSheetsFromSalesAdmin}
-            onSyncNewSheets={handleSyncNewSheetsOnly}
-            onAddAgent={handleAddAgent}
-            onUpdateAgentPin={handleUpdateAgentPin}
-            onToggleAgentStatus={handleToggleAgentStatus}
-            onRefreshAgentsFromSheets={handleRefreshAgentsFromSheets}
-            onDeductPayout={handleDeductSalesPayout}
-            onNavigate={handleTabChange}
-            tickets={tickets}
-            remittances={agentRemittances}
-            adminTransfers={adminTransfers}
-            dailyHistory={agentDailyHistory}
-            verifications={openingVerifications}
-            nowMs={nowMs}
-            lastAutoCloseDate={lastAutoCloseDate}
-            onVerifyOpening={handleVerifyOpening}
-            onRecordRemittance={handleRecordRemittance}
-            onRecordAdminTransfer={handleRecordAdminTransfer}
-            onPayWinner={handlePayWinner}
-            onRunEndOfDay={handleCloseDay}
-            appUsers={appUsers}
-            auditLogs={auditLogs}
+        {isUserAdmin && (activeTab === 'admin' || activeTab === 'sales-admin') && (
+          <AdminDashboard
+            key={`${activeSession.userId}-${adminUnlocked ? 'fb-open' : 'fb-locked'}`}
+            unlocked={adminUnlocked}
+            adminEmail={adminUser?.email ?? ''}
+            authChecking={adminAuthChecking}
+            authError={adminAuthError}
             currentUsername={activeSession.username}
+            onAdminSignIn={handleAdminSignIn}
+            onAdminSignOut={handleAdminSignOut}
+            tickets={tickets}
+            draws={draws}
+            prizeRates={prizeRates}
+            limits={limits}
+            appUsers={appUsers}
+            dailyHistory={agentDailyHistory}
+            adminTransfers={adminTransfers}
+            dayCloses={dayCloses}
+            closedNumbers={closedNumbers}
+            closedDates={closedDates}
+            nowMs={nowMs}
+            onVoidTicket={(ticketId) => handleVoidTicket(ticketId, 'Admin')}
+            onSavePrizeRates={handleSavePrizeRates}
+            onSaveLimits={handleSaveLimits}
+            onSaveDrawResults={(entries, ratesOverride) =>
+              applyDrawSaves(entries, ratesOverride ?? prizeRates)
+            }
+            onDeleteDrawResult={handleDeleteDrawResult}
             onCreateAppUser={handleCreateAppUser}
             onResetAppUserPin={handleResetAppUserPin}
             onSetAppUserStatus={handleSetAppUserStatus}
+            onCloseNumber={handleCloseNumber}
+            onReopenNumber={handleReopenNumber}
+            onRecordAdminAddedAmount={handleRecordAdminAddedAmount}
+            onCloseDate={handleCloseSpecificDate}
+            onReopenDate={handleReopenDate}
           />
         )}
 
@@ -4317,6 +4535,9 @@ export default function App() {
             limits={limits}
             prizeRates={prizeRates}
             nowMs={nowMs}
+            closedNumbers={closedNumbers}
+            isDayClosed={closedDates.includes(getTodayLocalDate(nowMs))}
+            allUsersTodayBetTotals={allUsersTodayBetTotals}
             isCutoffExempt={
               normalizeUsername(activeSession?.username ?? '') === 'test' ||
               normalizeUsername(agentProfile?.agentCode ?? '') === 'test'
@@ -4351,68 +4572,8 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'history' && <HistoryCheckerScreen draws={draws} />}
-
-        {isUserAdmin && activeTab === 'admin' && (
-          <AdminScreen
-            key={`${activeSession.userId}-${adminUnlocked ? 'fb-open' : 'fb-locked'}`}
-            unlocked={adminUnlocked}
-            adminEmail={adminUser?.email ?? ''}
-            authChecking={adminAuthChecking}
-            authError={adminAuthError}
-            onAdminSignIn={handleAdminSignIn}
-            onAdminSignOut={handleAdminSignOut}
-            tickets={tickets}
-            payouts={payouts}
-            dayCloses={dayCloses}
-            draws={draws}
-            limits={limits}
-            prizeRates={prizeRates}
-            nowMs={nowMs}
-            onSaveDrawResult={handleSaveDrawResult}
-            onSaveDrawResults={handleSaveDrawResults}
-            onRecheckDraw={handleRecheckDraw}
-            onDeleteDrawResult={handleDeleteDrawResult}
-            onAddPastDrawResult={handleAddPastDrawResult}
-            onSavePrizeRates={handleSavePrizeRates}
-            onVoidTicket={(ticketId) => handleVoidTicket(ticketId, 'Admin')}
-            onPayWinner={handlePayWinner}
-            onCloseDay={handleCloseDay}
-            onSaveLimits={handleSaveLimits}
-            agents={agents}
-            remittances={agentRemittances}
-            adminTransfers={adminTransfers}
-            dailyHistory={agentDailyHistory}
-            verifications={openingVerifications}
-            lastAutoCloseDate={lastAutoCloseDate}
-            onVerifyOpening={handleVerifyOpening}
-            onRecordRemittance={handleRecordRemittance}
-            onRecordAdminTransfer={handleRecordAdminTransfer}
-            appUsers={appUsers}
-            auditLogs={auditLogs}
-            currentUsername={activeSession.username}
-            onCreateAppUser={handleCreateAppUser}
-            onResetAppUserPin={handleResetAppUserPin}
-            onSetAppUserStatus={handleSetAppUserStatus}
-            sheetsProps={{
-              user: googleUser,
-              accessToken: sheetsToken,
-              isCheckingAuth,
-              spreadsheetId,
-              spreadsheetTitle,
-              autoSync,
-              isSyncing: isSyncingSheets,
-              lastSyncMessage,
-              syncError,
-              onSignIn: handleGoogleSignIn,
-              onSignOut: handleGoogleSignOut,
-              onCreateSheet: handleCreateSheet,
-              onConnectSheet: handleConnectSheet,
-              onDisconnectSheet: handleDisconnectSheet,
-              onToggleAutoSync: handleToggleAutoSync,
-              onSyncAll: handleManualSyncAll,
-            }}
-          />
+        {activeTab === 'history' && (
+          <HistoryCheckerScreen draws={draws} isAdmin={isUserAdmin} />
         )}
 
         {activeTab === 'payouts' && (
@@ -4428,7 +4589,7 @@ export default function App() {
         aria-label="Mobile navigation"
         className="fixed bottom-0 left-0 right-0 z-40 border-t border-slate-200 bg-white/95 backdrop-blur-md pb-safe md:hidden"
       >
-        <div className={`grid h-16 ${isUserAdmin ? 'grid-cols-5' : 'grid-cols-4'} items-center`}>
+        <div className="grid h-16 grid-cols-4 items-center">
           {visibleNavItems.map(({ id, label, mobileLabel, icon: Icon }) => {
             const active = activeTab === id;
             return (

@@ -13,6 +13,7 @@ import {
   DRAW_TIMES,
   type BetDraft,
   type BetType,
+  type ClosedNumberRecord,
   type DrawGame,
   type DrawTime,
   type LimitSettings,
@@ -20,7 +21,9 @@ import {
   type Ticket,
 } from '../types';
 import {
+  buildBetTotalsBySlot,
   clearBuyDraft,
+  findClosedNumberMatch,
   formatDurationShort,
   formatMoney,
   formatPhilippineClock,
@@ -28,7 +31,11 @@ import {
   getDayScheduleSummary,
   getDefaultDrawTime,
   getDrawCutoffInfo,
+  getGameBetLimitKey,
   getLast2GoverningGame,
+  getMaxBetForGame,
+  getNumberBetSlotKey,
+  getNumberLimitStatus,
   getNumberScheduleError,
   getPrintStatus,
   getRequiredDigitsForGame,
@@ -52,6 +59,9 @@ interface BuyTicketScreenProps {
   prizeRates: PrizeRates;
   nowMs: number;
   isCutoffExempt?: boolean;
+  closedNumbers?: ClosedNumberRecord[];
+  isDayClosed?: boolean;
+  allUsersTodayBetTotals?: Map<string, number>;
   onBuyTicket: (input: {
     buyerName: string;
     buyerPhone: string;
@@ -109,6 +119,9 @@ export function BuyTicketScreen({
   prizeRates,
   nowMs,
   isCutoffExempt = false,
+  closedNumbers = [],
+  isDayClosed = false,
+  allUsersTodayBetTotals,
   onBuyTicket,
   onVoidTicket,
   onPrintTicket,
@@ -188,16 +201,22 @@ export function BuyTicketScreen({
       ? Math.min(100, Math.round((todaySales / limits.dailyLimit) * 100))
       : 0;
 
-  const existingByNumber = useMemo(() => {
-    const map = new Map<string, number>();
-    for (const t of activeTodayTickets) {
-      for (const b of getTicketBets(t)) {
-        if (b.status === 'Voided') continue;
-        map.set(b.chosenNumber, (map.get(b.chosenNumber) ?? 0) + b.amount);
-      }
+  const localSlotTotals = useMemo(
+    () => buildBetTotalsBySlot(activeTodayTickets, today),
+    [activeTodayTickets, today],
+  );
+
+  const combinedSlotTotals = useMemo(() => {
+    if (!allUsersTodayBetTotals || allUsersTodayBetTotals.size === 0) {
+      return localSlotTotals;
     }
-    return map;
-  }, [activeTodayTickets]);
+    const merged = new Map<string, number>(allUsersTodayBetTotals);
+    for (const [k, v] of localSlotTotals.entries()) {
+      const globalVal = merged.get(k) ?? 0;
+      if (v > globalVal) merged.set(k, v);
+    }
+    return merged;
+  }, [allUsersTodayBetTotals, localSlotTotals]);
 
   const totalDraftAmount = useMemo(
     () =>
@@ -260,9 +279,16 @@ export function BuyTicketScreen({
     clearBuyDraft();
   }
 
-  function getRemainingForNumber(numberStr: string): number {
-    const existing = existingByNumber.get(numberStr) ?? 0;
-    return Math.max(0, limits.maxBetPerNumber - existing);
+  function getNumberStatus(
+    numberStr: string,
+    rowBetType: BetType,
+    targetDraw: DrawTime = drawTime,
+  ) {
+    const gameKey = getGameBetLimitKey(numberStr, rowBetType);
+    const slotKey = getNumberBetSlotKey(targetDraw, gameKey, numberStr);
+    const used = combinedSlotTotals.get(slotKey) ?? 0;
+    const maxLimit = getMaxBetForGame(limits, gameKey);
+    return getNumberLimitStatus(used, maxLimit);
   }
 
   function getPotentialWinLabel(
@@ -293,9 +319,14 @@ export function BuyTicketScreen({
     setError('');
     setConfirmVoidSaved(false);
 
+    if (isDayClosed) {
+      setError(`Sales for ${today} are closed by Admin.`);
+      return;
+    }
+
     if (cutoffInfo.isClosed && !isCutoffExempt) {
       setError(
-        `Cut-off reached: ticket sales for ${drawTime} closed at ${cutoffInfo.cutoffLabel} (30 minutes before draw).`,
+        `Cut-off reached: ticket sales for ${drawTime} closed at ${cutoffInfo.cutoffLabel} (15 minutes before draw).`,
       );
       return;
     }
@@ -309,6 +340,7 @@ export function BuyTicketScreen({
     }
 
     const parsedBets: { chosenNumber: string; amount: number; betType: BetType }[] = [];
+    const draftAddedBySlot = new Map<string, { amount: number; gameKey: ReturnType<typeof getGameBetLimitKey>; numberStr: string }>();
     for (let i = 0; i < betRows.length; i += 1) {
       const row = betRows[i];
       const { betType: rowBetType, game: rowGame } = resolveRowBetOption(row);
@@ -336,8 +368,27 @@ export function BuyTicketScreen({
         return;
       }
 
+      if (findClosedNumberMatch(closedNumbers, trimmedNumber, drawTime, rowBetType)) {
+        setError(`${prefix}Number closed by Admin.`);
+        return;
+      }
+
       if (!row.amount.trim() || !Number.isFinite(parsedAmount) || parsedAmount <= 0) {
         setError(`${prefix}Amount must be more than 0.`);
+        return;
+      }
+
+      const gameKey = getGameBetLimitKey(trimmedNumber, rowBetType);
+      const slotKey = getNumberBetSlotKey(drawTime, gameKey, trimmedNumber);
+      const prevDraft = draftAddedBySlot.get(slotKey)?.amount ?? 0;
+      const nextDraft = prevDraft + parsedAmount;
+      draftAddedBySlot.set(slotKey, { amount: nextDraft, gameKey, numberStr: trimmedNumber });
+
+      const status = getNumberStatus(trimmedNumber, rowBetType, drawTime);
+      if (status.state === 'full' || status.used + nextDraft > status.limit) {
+        setError(
+          `Limit reached. Remaining allowed bet for this number is only ₱${formatMoney(status.remaining)}`,
+        );
         return;
       }
 
@@ -568,6 +619,19 @@ export function BuyTicketScreen({
             </div>
           )}
 
+          {isDayClosed && (
+            <div
+              role="alert"
+              className="mb-6 flex items-start gap-3 rounded-xl border border-red-300 bg-red-50 p-4 text-sm font-semibold text-red-900"
+            >
+              <Ban
+                className="mt-0.5 h-5 w-5 shrink-0 text-red-700"
+                aria-hidden="true"
+              />
+              <span>Sales for today ({today}) are closed by Admin.</span>
+            </div>
+          )}
+
           {error && (
             <div
               role="alert"
@@ -634,7 +698,7 @@ export function BuyTicketScreen({
                 >
                   <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" aria-hidden="true" />
                   <span>
-                    Cut-off reached for {drawTime} (closed at {cutoffInfo.cutoffLabel}, 30 min before draw).
+                    Cut-off reached for {drawTime} (closed at {cutoffInfo.cutoffLabel}, 15 min before draw).
                     {isCutoffExempt
                       ? ' Test account: ticket creation allowed for testing.'
                       : ' Tickets cannot be created for this draw.'}
@@ -714,9 +778,19 @@ export function BuyTicketScreen({
                     : null;
                 const isAllowed =
                   row.chosenNumber.length === requiredLen && !schedError;
-                const remaining = isAllowed
-                  ? getRemainingForNumber(row.chosenNumber)
-                  : limits.maxBetPerNumber;
+                const closedMatch = isAllowed
+                  ? findClosedNumberMatch(
+                      closedNumbers,
+                      row.chosenNumber,
+                      drawTime,
+                      rowBetType,
+                    )
+                  : null;
+                const limitStatus = isAllowed
+                  ? getNumberStatus(row.chosenNumber, rowBetType, drawTime)
+                  : null;
+                const isNumberFull = limitStatus?.state === 'full';
+                const isNumberAlmostFull = limitStatus?.state === 'warning';
                 const potentialWin = getPotentialWinLabel(
                   rowBetType,
                   rowGame,
@@ -829,20 +903,36 @@ export function BuyTicketScreen({
                           }
                           placeholder={`${requiredLen} digits`}
                           className={`mt-1.5 block min-h-[56px] w-full rounded-xl border px-3 text-center font-mono text-2xl font-bold tracking-[0.14em] text-slate-900 placeholder:tracking-normal placeholder:text-base placeholder:font-medium placeholder:text-slate-400 focus:bg-white focus:outline-none focus:ring-2 tabular-nums ${
-                            schedError
+                            schedError || closedMatch || isNumberFull
                               ? 'border-red-400 bg-red-50 focus:border-red-600 focus:ring-red-600/20'
-                              : 'border-slate-300 bg-slate-50 focus:border-blue-700 focus:ring-blue-700/20'
+                              : isNumberAlmostFull
+                                ? 'border-amber-400 bg-amber-50 focus:border-amber-600 focus:ring-amber-600/20'
+                                : 'border-slate-300 bg-slate-50 focus:border-blue-700 focus:ring-blue-700/20'
                           }`}
                         />
                         {schedError ? (
                           <p className="mt-1.5 text-xs font-semibold text-red-700">
                             {schedError}
                           </p>
+                        ) : closedMatch ? (
+                          <p className="mt-1.5 text-xs font-semibold text-red-700">
+                            Number closed by Admin.
+                          </p>
+                        ) : isNumberFull ? (
+                          <p className="mt-1.5 text-xs font-semibold text-red-700 tabular-nums">
+                            Number full, remaining ₱0
+                          </p>
+                        ) : isNumberAlmostFull && limitStatus ? (
+                          <p className="mt-1.5 text-xs font-semibold text-amber-700 tabular-nums">
+                            Number almost full, remaining ₱{formatMoney(limitStatus.remaining)}
+                          </p>
+                        ) : isAllowed && limitStatus ? (
+                          <p className="mt-1.5 text-xs font-medium text-emerald-700 tabular-nums">
+                            Remaining allowed bet for this number: ₱{formatMoney(limitStatus.remaining)}
+                          </p>
                         ) : (
-                          <p className="mt-1.5 text-xs text-slate-500 tabular-nums">
-                            {isAllowed
-                              ? `${typeLabel} · Left: ${formatMoney(remaining)} / ${formatMoney(limits.maxBetPerNumber)}`
-                              : `Enter ${requiredLen} digits · Max ${formatMoney(limits.maxBetPerNumber)} per number`}
+                          <p className="mt-1.5 text-xs text-slate-500">
+                            Enter {requiredLen} digits
                           </p>
                         )}
                       </div>
@@ -895,7 +985,7 @@ export function BuyTicketScreen({
               <button
                 type="button"
                 onClick={handleAddBet}
-                disabled={cutoffInfo.isClosed && !isCutoffExempt}
+                disabled={isDayClosed || (cutoffInfo.isClosed && !isCutoffExempt)}
                 className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-xl border border-dashed border-blue-400 bg-blue-50/50 px-4 text-sm font-semibold text-blue-800 transition-colors hover:border-blue-600 hover:bg-blue-50 disabled:cursor-not-allowed disabled:opacity-50 active:scale-[0.99]"
               >
                 <Plus className="h-4 w-4 shrink-0" aria-hidden="true" />
@@ -916,14 +1006,16 @@ export function BuyTicketScreen({
 
             <button
               type="submit"
-              disabled={(cutoffInfo.isClosed && !isCutoffExempt) || printerProps.isBusy}
+              disabled={isDayClosed || (cutoffInfo.isClosed && !isCutoffExempt) || printerProps.isBusy}
               className="mt-2 flex min-h-[54px] w-full items-center justify-center rounded-xl bg-blue-700 px-6 text-base font-semibold text-white transition-colors hover:bg-blue-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-blue-700 focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:bg-slate-400 active:scale-[0.99]"
             >
-              {cutoffInfo.isClosed && !isCutoffExempt
-                ? `Cut-off Closed (${drawTime})`
-                : betRows.length > 1
-                  ? `SAVE + PRINT (${betRows.length} bets)${cutoffInfo.isClosed ? ' [TEST]' : ''}`
-                  : `SAVE + PRINT${cutoffInfo.isClosed ? ' [TEST]' : ''}`}
+              {isDayClosed
+                ? 'Day Closed by Admin'
+                : cutoffInfo.isClosed && !isCutoffExempt
+                  ? `Cut-off Closed (${drawTime})`
+                  : betRows.length > 1
+                    ? `SAVE + PRINT (${betRows.length} bets)${cutoffInfo.isClosed ? ' [TEST]' : ''}`
+                    : `SAVE + PRINT${cutoffInfo.isClosed ? ' [TEST]' : ''}`}
             </button>
           </form>
         </div>
@@ -976,7 +1068,7 @@ export function BuyTicketScreen({
               <strong className="font-semibold text-slate-800">9PM Sunday:</strong> 3D Exact, Last 2 (from 3D)
             </p>
             <p>
-              <strong className="font-semibold text-slate-800">Cut-off:</strong> 30 min before every draw
+              <strong className="font-semibold text-slate-800">Cut-off:</strong> 15 min before every draw
             </p>
           </div>
         </div>
@@ -1006,7 +1098,7 @@ export function BuyTicketScreen({
             <div className="flex items-center justify-between text-xs text-slate-600 tabular-nums">
               <span>Daily limit remaining</span>
               <span className="font-mono font-semibold text-slate-900">
-                {formatMoney(dailyRemaining)}
+                ₱{formatMoney(dailyRemaining)}
               </span>
             </div>
             <div className="mt-1.5 h-2 w-full overflow-hidden rounded-full bg-slate-100">
@@ -1017,9 +1109,6 @@ export function BuyTicketScreen({
                 style={{ width: `${dailyPct}%` }}
               />
             </div>
-            <p className="mt-1.5 text-xs text-slate-500 tabular-nums">
-              {formatMoney(todaySales)} of {formatMoney(limits.dailyLimit)} used · Max {formatMoney(limits.maxBetPerNumber)} per number
-            </p>
           </div>
         </div>
 

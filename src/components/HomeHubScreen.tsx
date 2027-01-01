@@ -125,9 +125,9 @@ export function HomeHubScreen({
     ...(isAdmin
       ? [
           {
-            tab: 'sales-admin' as TabId,
-            title: 'Admin Access',
-            subtitle: 'Manage agents & deduct payout from remit',
+            tab: 'admin' as TabId,
+            title: 'Admin Dashboard',
+            subtitle: 'Per-user computation, tickets, results, numbers & close day',
             icon: ShieldCheck,
             accent: 'bg-yellow-100 text-blue-900',
           },
@@ -144,7 +144,9 @@ export function HomeHubScreen({
     {
       tab: 'history',
       title: 'History Checker',
-      subtitle: 'Full draw history, hot & cold digit charts',
+      subtitle: isAdmin
+        ? 'Full draw history, hot & cold digit charts'
+        : 'Full draw history lookup',
       icon: History,
     },
     {
@@ -153,16 +155,6 @@ export function HomeHubScreen({
       subtitle: 'Recorded ticket prize payouts',
       icon: Banknote,
     },
-    ...(isAdmin
-      ? [
-          {
-            tab: 'admin' as TabId,
-            title: 'Ticket Admin (Firebase)',
-            subtitle: 'Draw results, limits, prize rates & Sheets',
-            icon: ShieldCheck,
-          },
-        ]
-      : []),
   ];
 
   return (

@@ -18,6 +18,8 @@ import {
   type AuditLogEntry,
   type BetType,
   type BuyTicketDraft,
+  type ClosedNumberGame,
+  type ClosedNumberRecord,
   type DailySalesRecord,
   type DayCloseRecord,
   type DrawGame,
@@ -26,15 +28,18 @@ import {
   type LimitSettings,
   type MatchTier,
   type PayoutRecord,
+  type PerUserDailyComputation,
   type PrizeRates,
   type Ticket,
   type TicketBet,
+  type BetLimitGameKey,
+  type PerGameBetLimits,
   type TicketStatus,
   type UserRole,
   type WinLabel,
 } from './types';
 
-export const DRAW_CUTOFF_MINUTES = 30;
+export const DRAW_CUTOFF_MINUTES = 15;
 export const AGENT_VOID_WINDOW_MS = 3 * 60 * 1000; // 3 minutes
 export const ADMIN_VOID_WINDOW_MS = 30 * 60 * 1000; // 30 minutes
 
@@ -63,6 +68,8 @@ export const STORAGE_KEYS = {
   activeUserSession: 'lottery_active_user_session_v1',
   auditLogs: 'lottery_audit_logs_v1',
   adminTransfers: 'lottery_admin_transfers_v1',
+  closedNumbers: 'lottery_closed_numbers_v1',
+  closedDates: 'lottery_closed_dates_v1',
 } as const;
 
 export const PHILIPPINE_TIME_ZONE = 'Asia/Manila'; // Fixed UTC+8, no DST
@@ -102,9 +109,9 @@ export function getDrawHour24(drawTime: DrawTime): number {
 }
 
 export function getDrawCutoffLabel(drawTime: DrawTime): string {
-  if (drawTime === '2PM') return '1:30 PM';
-  if (drawTime === '5PM') return '4:30 PM';
-  return '8:30 PM';
+  if (drawTime === '2PM') return '1:45 PM';
+  if (drawTime === '5PM') return '4:45 PM';
+  return '8:45 PM';
 }
 
 export interface DrawCutoffInfo {
@@ -1268,6 +1275,88 @@ export function calculateGameDigitStats(
   };
 }
 
+export function getGameBetLimitKey(
+  chosenNumber: string,
+  betType?: BetType,
+): BetLimitGameKey {
+  const digits = sanitizeLotteryNumberInput(chosenNumber);
+  if (betType === 'last2' || digits.length === 2) return 'last2';
+  if (digits.length === 4) return '4D';
+  if (digits.length === 6) return '6D';
+  return '3D';
+}
+
+export function getMaxBetForGame(
+  limits: LimitSettings,
+  gameKey: BetLimitGameKey,
+): number {
+  const perGame = limits.perGameMaxBet?.[gameKey];
+  if (typeof perGame === 'number' && Number.isFinite(perGame) && perGame > 0) {
+    return perGame;
+  }
+  return limits.maxBetPerNumber;
+}
+
+export function getNumberBetSlotKey(
+  drawTime: DrawTime,
+  gameKey: BetLimitGameKey,
+  chosenNumber: string,
+): string {
+  return `${drawTime}|${gameKey}|${sanitizeLotteryNumberInput(chosenNumber)}`;
+}
+
+export function buildBetTotalsBySlot(
+  tickets: Ticket[],
+  dateStr: string,
+): Map<string, number> {
+  const totals = new Map<string, number>();
+  for (const t of tickets) {
+    const tDate = normalizeDrawDate(t.date || t.drawDate || '');
+    if (tDate !== dateStr) continue;
+    if (normalizeTicketStatusValue(t.status) === 'Voided') continue;
+    const tDraw = normalizeDrawTime(t.drawTime ?? t.draw);
+    if (!tDraw) continue;
+    for (const b of getTicketBets(t)) {
+      if (normalizeTicketStatusValue(b.status) === 'Voided') continue;
+      const digits = sanitizeLotteryNumberInput(b.chosenNumber);
+      if (!digits) continue;
+      const amt = Number(b.amount);
+      if (!Number.isFinite(amt) || amt <= 0) continue;
+      const gameKey = getGameBetLimitKey(digits, b.betType);
+      const slotKey = getNumberBetSlotKey(tDraw, gameKey, digits);
+      totals.set(slotKey, roundMoney((totals.get(slotKey) ?? 0) + amt));
+    }
+  }
+  return totals;
+}
+
+export interface NumberLimitStatus {
+  used: number;
+  limit: number;
+  remaining: number;
+  pct: number;
+  state: 'ok' | 'warning' | 'full';
+}
+
+export function getNumberLimitStatus(
+  used: number,
+  maxLimit: number,
+): NumberLimitStatus {
+  const safeLimit = Number.isFinite(maxLimit) && maxLimit > 0 ? maxLimit : 0;
+  const safeUsed = Number.isFinite(used) && used > 0 ? used : 0;
+  const remaining = Math.max(0, roundMoney(safeLimit - safeUsed));
+  const pct = safeLimit > 0 ? (safeUsed / safeLimit) * 100 : 100;
+  const state: 'ok' | 'warning' | 'full' =
+    remaining <= 0 || pct >= 100 ? 'full' : pct >= 80 ? 'warning' : 'ok';
+  return {
+    used: roundMoney(safeUsed),
+    limit: safeLimit,
+    remaining,
+    pct,
+    state,
+  };
+}
+
 export function loadLimits(): LimitSettings {
   const data = readJson<Partial<LimitSettings>>(STORAGE_KEYS.limits, {});
   const maxBetPerNumber =
@@ -1278,7 +1367,20 @@ export function loadLimits(): LimitSettings {
     typeof data.dailyLimit === 'number' && data.dailyLimit > 0
       ? data.dailyLimit
       : DEFAULT_LIMITS.dailyLimit;
-  return { maxBetPerNumber, dailyLimit };
+  const rawPerGame = data.perGameMaxBet;
+  const pickGame = (k: BetLimitGameKey): number => {
+    const val = rawPerGame?.[k];
+    return typeof val === 'number' && Number.isFinite(val) && val > 0
+      ? val
+      : maxBetPerNumber;
+  };
+  const perGameMaxBet: PerGameBetLimits = {
+    '3D': pickGame('3D'),
+    '4D': pickGame('4D'),
+    '6D': pickGame('6D'),
+    last2: pickGame('last2'),
+  };
+  return { maxBetPerNumber, dailyLimit, perGameMaxBet };
 }
 
 export function saveLimits(limits: LimitSettings): void {
@@ -2655,5 +2757,455 @@ export function createAuditEntry(input: {
     timestamp: new Date().toISOString(),
   };
 }
+
+// ---------- Closed Hot Numbers (per game & draw) ----------
+
+export function loadClosedNumbers(): ClosedNumberRecord[] {
+  const data = readJson<unknown>(STORAGE_KEYS.closedNumbers, []);
+  if (!Array.isArray(data)) return [];
+  return data
+    .filter(
+      (r): r is ClosedNumberRecord =>
+        Boolean(r) &&
+        typeof r === 'object' &&
+        typeof (r as ClosedNumberRecord).id === 'string' &&
+        typeof (r as ClosedNumberRecord).number === 'string',
+    )
+    .map((r) => ({
+      id: r.id,
+      game: r.game,
+      number: sanitizeLotteryNumberInput(r.number),
+      drawTime: r.drawTime === '2PM' || r.drawTime === '5PM' || r.drawTime === '9PM' ? r.drawTime : 'ALL',
+      closedAt: r.closedAt || new Date().toISOString(),
+    }));
+}
+
+export function saveClosedNumbers(records: ClosedNumberRecord[]): void {
+  writeJson(STORAGE_KEYS.closedNumbers, records);
+}
+
+export function getClosedGameForBet(chosenNumber: string, betType?: BetType): ClosedNumberGame | null {
+  const digits = sanitizeLotteryNumberInput(chosenNumber);
+  if (betType === 'last2' || digits.length === 2) return 'Last 2';
+  if (digits.length === 3) return '3D';
+  if (digits.length === 4) return '4D';
+  if (digits.length === 6) return '6D';
+  return null;
+}
+
+export function findClosedNumberMatch(
+  closedNumbers: ClosedNumberRecord[],
+  chosenNumber: string,
+  drawTime: DrawTime,
+  betType?: BetType,
+): ClosedNumberRecord | null {
+  const digits = sanitizeLotteryNumberInput(chosenNumber);
+  const betGame = getClosedGameForBet(digits, betType);
+  if (!digits || !betGame) return null;
+  for (const rec of closedNumbers) {
+    const recDigits = sanitizeLotteryNumberInput(rec.number);
+    const drawMatches = rec.drawTime === 'ALL' || rec.drawTime === drawTime;
+    if (!drawMatches) continue;
+    if (rec.game === betGame && recDigits === digits) {
+      return rec;
+    }
+  }
+  return null;
+}
+
+// ---------- Closed / Locked Dates ----------
+
+export function loadClosedDates(): string[] {
+  const data = readJson<unknown>(STORAGE_KEYS.closedDates, []);
+  if (!Array.isArray(data)) return [];
+  return Array.from(
+    new Set(
+      data.filter((d): d is string => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d)),
+    ),
+  ).sort((a, b) => b.localeCompare(a));
+}
+
+export function saveClosedDates(dates: string[]): void {
+  writeJson(STORAGE_KEYS.closedDates, Array.from(new Set(dates)).sort((a, b) => b.localeCompare(a)));
+}
+
+// ---------- Ticket 30-Minute Admin Void Window ----------
+
+export function getTicketAdminVoidRemainingMs(ticket: Ticket, nowMs: number = Date.now()): number {
+  const createdMs = new Date(ticket.createdAtIso ?? ticket.createdAt).getTime();
+  if (!Number.isFinite(createdMs)) return 0;
+  return Math.max(0, createdMs + ADMIN_VOID_WINDOW_MS - nowMs);
+}
+
+export function isTicketAdminVoidAllowed(
+  ticket: Ticket,
+  closedDates: string[],
+  nowMs: number = Date.now(),
+): { allowed: boolean; remainingMs: number; reason: string } {
+  if (ticket.status === 'Voided') {
+    return { allowed: false, remainingMs: 0, reason: 'Already Void' };
+  }
+  if (closedDates.includes(ticket.date)) {
+    return { allowed: false, remainingMs: 0, reason: 'Day Closed' };
+  }
+  const remainingMs = getTicketAdminVoidRemainingMs(ticket, nowMs);
+  if (remainingMs <= 0) {
+    return { allowed: false, remainingMs: 0, reason: 'Over 30 min' };
+  }
+  return { allowed: true, remainingMs, reason: '' };
+}
+
+// ---------- Hot Numbers Tracker (Admin only: 3D, 4D, 6D, Last 2) ----------
+
+export interface HotNumberTrackerResult {
+  game: ClosedNumberGame;
+  topNumbers: { number: string; count: number }[];
+  topDigits: { digit: string; count: number }[];
+  last10Results: {
+    id: string;
+    drawDate: string;
+    drawTime?: DrawTime;
+    winningNumber: string;
+  }[];
+  totalResults: number;
+}
+
+export function getHotNumberStatsForGame(
+  draws: DrawResult[],
+  game: ClosedNumberGame,
+): HotNumberTrackerResult {
+  const sorted = [...draws]
+    .filter((d) => /^\d+$/.test(sanitizeLotteryNumberInput(d.winningNumber)))
+    .sort((a, b) => {
+      const byDate = b.drawDate.localeCompare(a.drawDate);
+      if (byDate !== 0) return byDate;
+      return b.savedAt.localeCompare(a.savedAt);
+    });
+
+  const matching: {
+    id: string;
+    drawDate: string;
+    drawTime?: DrawTime;
+    winningNumber: string;
+  }[] = [];
+
+  for (const d of sorted) {
+    const cleanNum = sanitizeLotteryNumberInput(d.winningNumber);
+    if (game === 'Last 2') {
+      const isLast2Source = d.governsLast2 || (!d.isManualHistory && cleanNum.length >= 2);
+      if (isLast2Source && cleanNum.length >= 2) {
+        matching.push({
+          id: d.id,
+          drawDate: d.drawDate,
+          drawTime: d.drawTime,
+          winningNumber: cleanNum.slice(-2),
+        });
+      }
+    } else {
+      const inferred = inferDrawGame(d);
+      const reqLen = getRequiredDigitsForGame(game);
+      if (inferred === game && cleanNum.length === reqLen) {
+        matching.push({
+          id: d.id,
+          drawDate: d.drawDate,
+          drawTime: d.drawTime,
+          winningNumber: cleanNum,
+        });
+      }
+    }
+  }
+
+  const numCounts = new Map<string, number>();
+  const digitCounts = new Map<string, number>();
+  for (let i = 0; i <= 9; i += 1) digitCounts.set(String(i), 0);
+
+  for (const item of matching) {
+    numCounts.set(item.winningNumber, (numCounts.get(item.winningNumber) ?? 0) + 1);
+    for (const ch of item.winningNumber) {
+      if (digitCounts.has(ch)) {
+        digitCounts.set(ch, (digitCounts.get(ch) ?? 0) + 1);
+      }
+    }
+  }
+
+  const topNumbers = Array.from(numCounts.entries())
+    .map(([number, count]) => ({ number, count }))
+    .sort((a, b) => b.count - a.count || a.number.localeCompare(b.number))
+    .slice(0, 5);
+
+  const topDigits = Array.from(digitCounts.entries())
+    .map(([digit, count]) => ({ digit, count }))
+    .filter((d) => d.count > 0)
+    .sort((a, b) => b.count - a.count || a.digit.localeCompare(b.digit))
+    .slice(0, 5);
+
+  return {
+    game,
+    topNumbers,
+    topDigits,
+    last10Results: matching.slice(0, 10),
+    totalResults: matching.length,
+  };
+}
+
+// ---------- Strict Per-User Daily Computation ----------
+
+function getTicketCanonicalUsername(ticket: Ticket): string {
+  const fromUsername = normalizeUsername(ticket.username ?? '');
+  if (fromUsername) return fromUsername;
+  const fromCode = normalizeUsername(ticket.agentCode ?? '');
+  if (fromCode) return fromCode;
+  const fromName = normalizeUsername(ticket.agentName ?? '');
+  if (fromName) return fromName;
+  return 'unassigned';
+}
+
+function getHistoryCanonicalUsername(h: AgentDailyHistoryRecord): string {
+  const fromCode = normalizeUsername(h.agentCode ?? '');
+  if (fromCode) return fromCode;
+  const fromName = normalizeUsername(h.agentName ?? '');
+  if (fromName) return fromName;
+  return normalizeUsername(h.agentKey.replace(/^NAME:/i, '')) || 'unassigned';
+}
+
+function getTransferCanonicalUsername(tr: AdminTransferRecord): string {
+  const fromCode = normalizeUsername(tr.agentCode ?? '');
+  if (fromCode) return fromCode;
+  const fromName = normalizeUsername(tr.agentName ?? '');
+  if (fromName) return fromName;
+  return normalizeUsername(tr.agentKey.replace(/^NAME:/i, '')) || 'unassigned';
+}
+
+/**
+ * Computes completely separate daily finances for each user/agent.
+ * Never merges two users together. Preserves Lea's existing history, tickets, and carryover.
+ */
+export function computePerUserDailyList(params: {
+  dateStr: string;
+  appUsers: AppUser[];
+  tickets: Ticket[];
+  dailyHistory: AgentDailyHistoryRecord[];
+  adminTransfers: AdminTransferRecord[];
+}): PerUserDailyComputation[] {
+  const { dateStr, appUsers, tickets, dailyHistory, adminTransfers } = params;
+
+  const userBuckets = new Map<
+    string,
+    {
+      userKey: string;
+      userId?: string;
+      username: string;
+      displayName: string;
+      role: UserRole;
+      status: AppUser['status'];
+    }
+  >();
+
+  // Helper to match existing records belonging to an app user (handles legacy Lea entries)
+  const resolveBucketKey = (
+    rawUsername: string,
+    rawId?: string,
+    rawName?: string,
+  ): string => {
+    const normU = normalizeUsername(rawUsername);
+    const normN = normalizeUsername(rawName ?? '');
+    if (rawId) {
+      const byId = appUsers.find((u) => u.id === rawId);
+      if (byId) return byId.username;
+    }
+    if (normU) {
+      const byUsername = appUsers.find((u) => u.username === normU);
+      if (byUsername) return byUsername.username;
+      const byNameMatch = appUsers.find((u) => normalizeUsername(u.name) === normU);
+      if (byNameMatch) return byNameMatch.username;
+    }
+    if (normN) {
+      const byName = appUsers.find((u) => normalizeUsername(u.name) === normN);
+      if (byName) return byName.username;
+      const byUser = appUsers.find((u) => u.username === normN);
+      if (byUser) return byUser.username;
+    }
+    return normU || normN || 'unassigned';
+  };
+
+  // 1. Seed ONLY Agent users from the single app_users list (keep Admin out of sales unless they sold tickets)
+  for (const u of appUsers) {
+    if (u.role === 'Agent') {
+      userBuckets.set(u.username, {
+        userKey: u.username,
+        userId: u.id,
+        username: u.username,
+        displayName: u.name.trim() || u.username,
+        role: u.role,
+        status: u.status,
+      });
+    }
+  }
+
+  // 2. Include any user who has tickets (even legacy users not yet listed in app_users, preserving Lea!)
+  for (const t of tickets) {
+    const rawU = getTicketCanonicalUsername(t);
+    const key = resolveBucketKey(rawU, t.agentId, t.agentName);
+    if (!userBuckets.has(key)) {
+      const matched = appUsers.find((u) => u.username === key);
+      // Skip unassigned if no amount, otherwise show so no ticket is hidden
+      const label =
+        matched?.name?.trim() ||
+        t.agentName?.trim() ||
+        t.agentCode?.trim() ||
+        (key === 'unassigned' ? 'Unassigned' : key);
+      userBuckets.set(key, {
+        userKey: key,
+        userId: matched?.id ?? t.agentId,
+        username: matched?.username ?? key,
+        displayName: label,
+        role: matched?.role ?? 'Agent',
+        status: matched?.status ?? 'Active',
+      });
+    }
+  }
+
+  // 3. Include any user who has saved carryover history
+  for (const h of dailyHistory) {
+    const rawU = getHistoryCanonicalUsername(h);
+    const key = resolveBucketKey(rawU, undefined, h.agentName);
+    if (!userBuckets.has(key)) {
+      const matched = appUsers.find((u) => u.username === key);
+      userBuckets.set(key, {
+        userKey: key,
+        userId: matched?.id,
+        username: matched?.username ?? key,
+        displayName: matched?.name?.trim() || h.agentName?.trim() || key,
+        role: matched?.role ?? 'Agent',
+        status: matched?.status ?? 'Active',
+      });
+    }
+  }
+
+  const results: PerUserDailyComputation[] = [];
+
+  for (const meta of userBuckets.values()) {
+    const userTickets = tickets
+      .filter((t) => {
+        const tDate = normalizeDrawDate(t.date, t.drawAt ?? t.createdAt);
+        if (tDate !== dateStr) return false;
+        const tKey = resolveBucketKey(
+          getTicketCanonicalUsername(t),
+          t.agentId,
+          t.agentName,
+        );
+        return tKey === meta.userKey;
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const userHistory = dailyHistory
+      .filter((h) => {
+        const hKey = resolveBucketKey(
+          getHistoryCanonicalUsername(h),
+          undefined,
+          h.agentName,
+        );
+        return hKey === meta.userKey;
+      })
+      .sort((a, b) => b.date.localeCompare(a.date) || b.closedAt.localeCompare(a.closedAt));
+
+    // Previous Carryover (strictly THIS user only, latest history date < selected date)
+    const priorHistory = userHistory.filter((h) => h.date < dateStr);
+    const latestPrior = priorHistory[0];
+    const previousCarryover = latestPrior
+      ? Math.max(
+          0,
+          roundMoney(
+            latestPrior.carryoverToNextDay !== undefined
+              ? latestPrior.carryoverToNextDay
+              : latestPrior.remainingBalance,
+          ),
+        )
+      : 0;
+
+    // Today Gross & Payout (strictly THIS user's non-voided tickets on dateStr)
+    let grossRaw = 0;
+    let ticketCount = 0;
+    let totalPayoutRaw = 0;
+    let winningTicketCount = 0;
+
+    for (const t of userTickets) {
+      const tStatus = normalizeTicketStatusValue(t.status);
+      if (tStatus === 'Voided') continue;
+      const amt = calculateRemainingAmount(getTicketBets(t));
+      if (amt > 0) {
+        grossRaw += amt;
+        ticketCount += 1;
+      }
+      if (tStatus === 'WINNING') {
+        const prize = Number(t.prizeWon) || 0;
+        if (prize > 0) {
+          totalPayoutRaw += prize;
+          winningTicketCount += 1;
+        }
+      }
+    }
+
+    const grossSales = roundMoney(grossRaw);
+    const commission = roundMoney(grossSales * COMMISSION_RATE);
+    const netSales = roundMoney(grossSales - commission);
+    const totalPool = roundMoney(previousCarryover + netSales);
+    const totalPayout = roundMoney(totalPayoutRaw);
+
+    const addedRecords = adminTransfers
+      .filter((tr) => {
+        if (tr.date !== dateStr) return false;
+        const trKey = resolveBucketKey(
+          getTransferCanonicalUsername(tr),
+          undefined,
+          tr.agentName,
+        );
+        return trKey === meta.userKey;
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+
+    const adminAddedAmount = roundMoney(
+      addedRecords.reduce((sum, tr) => sum + (Number(tr.amount) || 0), 0),
+    );
+
+    const poolPlusAdded = roundMoney(totalPool + adminAddedAmount);
+    const shortfall = Math.max(0, roundMoney(totalPayout - poolPlusAdded));
+    const carryoverToNextDay = Math.max(0, roundMoney(poolPlusAdded - totalPayout));
+
+    results.push({
+      userKey: meta.userKey,
+      userId: meta.userId,
+      username: meta.username,
+      displayName: meta.displayName,
+      role: meta.role,
+      status: meta.status,
+      date: dateStr,
+      previousCarryover,
+      grossSales,
+      commission,
+      netSales,
+      totalPool,
+      totalPayout,
+      winningTicketCount,
+      ticketCount,
+      adminAddedAmount,
+      shortfall,
+      carryoverToNextDay,
+      tickets: userTickets,
+      history: userHistory,
+      addedRecords,
+    });
+  }
+
+  // Sort: Lea first if present, then users with activity, then alphabetically
+  return results.sort((a, b) => {
+    const aIsLea = a.username === 'lea' || a.displayName.toLowerCase() === 'lea';
+    const bIsLea = b.username === 'lea' || b.displayName.toLowerCase() === 'lea';
+    if (aIsLea && !bIsLea) return -1;
+    if (!aIsLea && bIsLea) return 1;
+    return a.displayName.localeCompare(b.displayName);
+  });
+}
+
 
 

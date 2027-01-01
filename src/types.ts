@@ -60,7 +60,7 @@ export interface Ticket {
   draw?: DrawTime;
   drawTime?: DrawTime; // '2PM' | '5PM' | '9PM'
   drawAt?: string; // ISO string converted from Firestore Timestamp
-  cutoffAt?: string; // ISO string converted from Firestore Timestamp (drawAt - 30 min)
+  cutoffAt?: string; // ISO string converted from Firestore Timestamp (drawAt - 15 min)
   createdAt: string; // ISO string
   createdAtIso?: string;
   status: TicketStatus; // Rolled-up status
@@ -155,14 +155,27 @@ export interface DrawResult {
   updatedAt?: string;
 }
 
+export type BetLimitGameKey = '3D' | '4D' | '6D' | 'last2';
+
+export type PerGameBetLimits = Record<BetLimitGameKey, number>;
+
+export const DEFAULT_PER_GAME_MAX_BET: PerGameBetLimits = {
+  '3D': 5000,
+  '4D': 5000,
+  '6D': 5000,
+  last2: 5000,
+};
+
 export interface LimitSettings {
   maxBetPerNumber: number;
   dailyLimit: number;
+  perGameMaxBet?: PerGameBetLimits;
 }
 
 export const DEFAULT_LIMITS: LimitSettings = {
   maxBetPerNumber: 5000,
   dailyLimit: 50000,
+  perGameMaxBet: { ...DEFAULT_PER_GAME_MAX_BET },
 };
 
 export interface DailySalesRecord {
@@ -271,6 +284,46 @@ export interface AgentDailyHistoryRecord {
   byDraw: Record<DrawTime, AgentDrawStats>;
   closedAt: string; // ISO string
   isAutoClosed: boolean;
+  previousCarryover?: number;
+  totalPool?: number;
+  totalPayout?: number;
+  adminAddedAmount?: number;
+  shortfall?: number;
+  carryoverToNextDay?: number;
+}
+
+export type ClosedNumberGame = '3D' | '4D' | '6D' | 'Last 2';
+
+export interface ClosedNumberRecord {
+  id: string;
+  game: ClosedNumberGame;
+  number: string;
+  drawTime: 'ALL' | DrawTime;
+  closedAt: string;
+}
+
+export interface PerUserDailyComputation {
+  userKey: string;
+  userId?: string;
+  username: string;
+  displayName: string;
+  role: UserRole;
+  status: AppUserStatus;
+  date: string;
+  previousCarryover: number;
+  grossSales: number;
+  commission: number;
+  netSales: number;
+  totalPool: number;
+  totalPayout: number;
+  winningTicketCount: number;
+  ticketCount: number;
+  adminAddedAmount: number;
+  shortfall: number;
+  carryoverToNextDay: number;
+  tickets: Ticket[];
+  history: AgentDailyHistoryRecord[];
+  addedRecords: AdminTransferRecord[];
 }
 
 export interface AgentTrackerRow {
