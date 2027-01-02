@@ -40,7 +40,7 @@ interface HomeHubScreenProps {
   remittances: AgentRemittanceRecord[];
   adminTransfers?: AdminTransferRecord[];
   dailyHistory: AgentDailyHistoryRecord[];
-  verifications: AgentOpeningVerification[];
+  verifications?: AgentOpeningVerification[];
   ticketCount: number;
   nowMs: number;
   onNavigate: (tab: TabId) => void;
@@ -56,7 +56,7 @@ export function HomeHubScreen({
   remittances,
   adminTransfers = [],
   dailyHistory,
-  verifications,
+  verifications = [],
   ticketCount,
   nowMs,
   onNavigate,
@@ -251,23 +251,6 @@ export function HomeHubScreen({
                 Gross Sales − 10% Commission = Net Remit (voids excluded)
               </p>
             </div>
-            <span
-              className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1 text-xs font-semibold ${
-                agentRow.openingVerified
-                  ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
-                  : agentRow.previousBalance > 0
-                    ? 'border-amber-300 bg-amber-50 text-amber-900'
-                    : 'border-slate-200 bg-slate-50 text-slate-700'
-              }`}
-            >
-              <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              Opening:{' '}
-              {agentRow.openingVerified
-                ? 'Verified'
-                : agentRow.previousBalance > 0
-                  ? 'Not Verified'
-                  : 'Ready'}
-            </span>
           </div>
 
           <div className="mt-3 grid grid-cols-2 gap-2.5 lg:grid-cols-4 tabular-nums">

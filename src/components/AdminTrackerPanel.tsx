@@ -50,7 +50,7 @@ interface AdminTrackerPanelProps {
   verifications: AgentOpeningVerification[];
   nowMs: number;
   lastAutoCloseDate: string;
-  onVerifyOpening: (agent: {
+  onVerifyOpening?: (agent: {
     agentKey: string;
     agentCode: string;
     agentName: string;
@@ -115,7 +115,6 @@ export function AdminTrackerPanel({
   verifications,
   nowMs,
   lastAutoCloseDate,
-  onVerifyOpening,
   onRecordRemittance,
   onRecordAdminTransfer,
   onPayWinner,
@@ -213,23 +212,6 @@ export function AdminTrackerPanel({
     [dailyHistory],
   );
 
-  function handleVerifyClick(row: AgentTrackerRow) {
-    setFeedback(null);
-    const res = onVerifyOpening({
-      agentKey: row.agentKey,
-      agentCode: row.agentCode,
-      agentName: row.agentName,
-      openingBalance: row.previousBalance,
-    });
-    if (!res.ok) {
-      setFeedback({ type: 'error', message: res.error });
-      return;
-    }
-    setFeedback({
-      type: 'success',
-      message: `Opening balance verified for ${row.agentName}${row.agentCode ? ` (${row.agentCode})` : ''}. Tickets accepted for today.`,
-    });
-  }
 
   function handleRemitSubmit(row: AgentTrackerRow) {
     setFeedback(null);
@@ -511,7 +493,6 @@ export function AdminTrackerPanel({
               <th className="px-3 py-2.5 text-right text-blue-900">Admin Transferred</th>
               <th className="px-3 py-2.5 text-right">Remitted</th>
               <th className="px-3 py-2.5 text-right">Remaining Balance</th>
-              <th className="px-3 py-2.5">Opening</th>
               <th className="px-3 py-2.5">Actions</th>
             </tr>
           </thead>
@@ -519,7 +500,7 @@ export function AdminTrackerPanel({
             {rows.length === 0 ? (
               <tr>
                 <td
-                  colSpan={14}
+                  colSpan={13}
                   className="px-4 py-6 text-center text-sm text-slate-500"
                 >
                   No agents or sales recorded for today yet.
@@ -583,27 +564,7 @@ export function AdminTrackerPanel({
                   <td className="px-3 py-2.5 text-right font-mono text-[11px] whitespace-nowrap">
                     {renderSignedBalanceLabel(row.remainingBalance)}
                   </td>
-                  <td className="px-3 py-2.5">
-                    {row.openingVerified ? (
-                      <span className="inline-flex items-center gap-1 rounded-md border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-800 whitespace-nowrap">
-                        <ShieldCheck className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                        Verified
-                      </span>
-                    ) : (
-                      <div className="flex flex-col items-start gap-1">
-                        <span className="rounded-md border border-amber-300 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-900 whitespace-nowrap">
-                          Not Verified
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => handleVerifyClick(row)}
-                          className="rounded-md bg-blue-700 px-2 py-1 text-[10px] font-semibold text-white hover:bg-blue-800 whitespace-nowrap"
-                        >
-                          Verify Opening
-                        </button>
-                      </div>
-                    )}
-                  </td>
+
                   <td className="px-3 py-2.5">
                     <div className="flex flex-col gap-1.5">
                       {onRecordAdminTransfer && (
@@ -697,9 +658,7 @@ export function AdminTrackerPanel({
                     </span>
                   )}
                 </td>
-                <td colSpan={2} className="px-3 py-2.5 text-[11px] font-medium text-slate-600">
-                  {rows.filter((r) => r.openingVerified).length}/{rows.length} Verified
-                </td>
+                <td className="px-3 py-2.5 text-[11px] font-medium text-slate-600"></td>
               </tr>
             </tfoot>
           )}

@@ -1816,11 +1816,11 @@ export function findOpeningVerification(
 }
 
 export function isAgentOpeningVerified(
-  dateStr: string,
-  agentKey: string,
-  verifications: AgentOpeningVerification[],
+  _dateStr?: string,
+  _agentKey?: string,
+  _verifications?: AgentOpeningVerification[],
 ): boolean {
-  return Boolean(findOpeningVerification(dateStr, agentKey, verifications));
+  return true;
 }
 
 function emptyDrawStats(): AgentDrawStats {
@@ -2066,8 +2066,8 @@ export function computeAgentTrackerRows(params: {
       previousBalance,
       remitted,
       remainingBalance,
-      openingVerified: Boolean(verification),
-      openingVerifiedAt: verification?.verifiedAt,
+      openingVerified: true,
+      openingVerifiedAt: undefined,
       byDraw,
       totalToday,
     });

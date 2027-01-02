@@ -108,7 +108,6 @@ import {
   hashUserPin,
   isAdminOnlyTab,
   isLast2GoverningDraw,
-  isAgentOpeningVerified,
   isTicketAdminVoidAllowed,
   isUncheckedTicketStatus,
   normalizeChosenNumber,
@@ -1391,27 +1390,6 @@ export default function App() {
       };
     }
 
-    // Version 10: Opening Verification gate when an agent has carried-over balance from yesterday
-    if (agentProfile) {
-      const activeAgentKey = getAgentKey(
-        agentProfile.agentCode,
-        agentProfile.fullName,
-      );
-      const openingBal = getAgentPreviousBalance(
-        activeAgentKey,
-        today,
-        agentDailyHistory,
-      );
-      if (
-        openingBal > 0 &&
-        !isAgentOpeningVerified(today, activeAgentKey, openingVerifications)
-      ) {
-        return {
-          ok: false,
-          error: `Opening Balance (${formatMoney(openingBal)}) not verified yet. Ask Admin to tap Verify Opening for ${agentProfile.fullName} before accepting new tickets today.`,
-        };
-      }
-    }
 
     // Active (non-voided) tickets for today
     const activeTodayTickets = tickets.filter(

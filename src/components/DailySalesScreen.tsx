@@ -494,7 +494,6 @@ export function DailySalesScreen({
                         <p className="text-xs text-slate-500">
                           {rec.agentName || 'Agent'}
                           {rec.agentCode ? ` (${rec.agentCode})` : ''}
-                          {rec.carryOverVerified ? ' · Carry over verified' : ''}
                         </p>
                       </div>
                       <p
